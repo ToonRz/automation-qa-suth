@@ -37,61 +37,34 @@ cp .env.example .env
 # 4. สร้าง config/users.json สำหรับ Telegram bot
 cp config/users.example.json config/users.json
 # แก้ config/users.json ใส่ chat_id/telegram_id ของคุณ + credentials จริง
+
+# 5. สร้าง config/accounts.json (bot ใช้ COURT_PRIORITY จากไฟล์นี้ด้วย)
+cp config/accounts.example.json config/accounts.json
+# ใส่ลำดับสนามจริง; CLI ใช้ accounts ในไฟล์นี้ ส่วน bot ใช้ accounts ใน users.json
 ```
 
 > ไม่ต้องรัน `npx playwright install chromium` — เราใช้ system Chrome ผ่าน `channel: 'chrome'`
+> คำสั่ง cp ด้านบนสำหรับเครื่องใหม่ที่ยังไม่มีไฟล์เท่านั้น เครื่องเดิมให้อ่าน [คู่มือปรับ config](config/README.md)
+> ก่อนแก้ โดยเก็บค่าจริงไว้และไม่คัดลอก example ทับ config เดิม
 
 ---
 
 ## 3. Configuration
 
-### 3.1 Local CLI — `config/accounts.json`
+### 3.1 Accounts และลำดับสนาม — `config/accounts.json`
 
-ใช้กับ `npm start` / `npm run now` / `npm run dry-run` (ไม่ผ่าน Telegram bot):
-
-```json
-{
-  "COURT_PRIORITY": ["แบดมินตัน2", "แบดมินตัน1"],
-  "accounts": [
-    { "username": "650910088", "password": "Pin@2546", "slot": "17:30_18:30" },
-    { "username": "671211370", "password": "...",     "slot": "18:30_19:30" }
-  ]
-}
-```
+ดูโครงสร้างที่ [config/accounts.example.json](config/accounts.example.json)
+`COURT_PRIORITY` ใช้ร่วมกันทั้ง bot และ CLI; `accounts` ในไฟล์นี้ใช้เฉพาะ CLI
 
 ### 3.2 Telegram bot — `config/users.json`
 
-ใช้กับ `npm run bot` (multi-user: owner + friends):
+ดูโครงสร้างที่ [config/users.example.json](config/users.example.json)
+บัญชีของ bot อยู่ใน `users[].accounts`; มี owner หนึ่งคนและ friend ได้หลายคน
+ตัวอย่างตั้ง `cron_enabled: false` เพื่อความชัดเจนว่าไม่พร้อมจองจริง ต้องเลือกค่าตอนตั้งเครื่องใหม่
+เครื่องเดิมเก็บค่าเดิมไว้ รวมถึงการไม่มี field ซึ่งหมายถึงเปิด cron
 
-```json
-{
-  "users": [
-    {
-      "telegram_id": 123456789,
-      "chat_id": 123456789,
-      "display_name": "ณราวิชญ์ (Owner)",
-      "role": "owner",
-      "accounts": [
-        { "username": "650910088", "password": "...", "slot": "17:30_18:30" }
-      ]
-    },
-    {
-      "telegram_id": 987654321,
-      "chat_id": 987654321,
-      "display_name": "เพื่อน A",
-      "role": "friend",
-      "accounts": [
-        { "username": "...", "password": "...", "slot": "20:30_21:30" }
-      ]
-    }
-  ]
-}
-```
-
-- `role: 'owner'` — มีได้แค่ 1 คน; ได้รับ abort alert DM
-- `role: 'friend'` — มีได้หลายคน; เปิด cron ผ่าน `/cron on` เพื่อจองอัตโนมัติ
-
-> **ทั้ง 2 ไฟล์มี credentials จริง** — ดู [Security](#11-security) ก่อน push
+รายการ config ครบทุกไฟล์, optional fields และขั้นตอน migration สำหรับ agent อยู่ใน
+[config/README.md](config/README.md) รวม runtime cache/state ที่ควรให้ระบบสร้างเอง
 
 ### 3.3 Court Priority — slot-first, court-priority-second
 

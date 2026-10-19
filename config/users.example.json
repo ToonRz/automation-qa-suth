@@ -1,24 +1,28 @@
 {
   "users": [
     {
-      "telegram_id": 123456789,
-      "chat_id": 123456789,
-      "display_name": "ณราวิชญ์ (Owner)",
+      "telegram_id": 100000001,
+      "chat_id": 100000001,
+      "display_name": "Example owner — keep the existing value",
       "role": "owner",
+      "cron_enabled": false,
+      "pending_booking": false,
       "accounts": [
-        { "username": "650910088", "password": "REPLACE_ME", "court": "แบดมินตัน1", "slot": "17:30_18:30" },
-        { "username": "671211370", "password": "REPLACE_ME", "court": "แบดมินตัน1", "slot": "18:30_19:30" },
-        { "username": "670910322", "password": "REPLACE_ME", "court": "แบดมินตัน1", "slot": "19:30_20:30" }
+        {
+          "username": "COPY_EXISTING_USERNAME",
+          "password": "COPY_EXISTING_PASSWORD",
+          "slot": "COPY_EXISTING_SLOT"
+        }
       ]
     },
     {
-      "telegram_id": 987654321,
-      "chat_id": 987654321,
-      "display_name": "เพื่อน A",
+      "telegram_id": 100000002,
+      "chat_id": 100000002,
+      "display_name": "Example friend — keep the existing value",
       "role": "friend",
-      "accounts": [
-        { "username": "671211170", "password": "REPLACE_ME", "court": "แบดมินตัน1", "slot": "20:30_21:30" }
-      ]
+      "cron_enabled": false,
+      "pending_booking": false,
+      "accounts": []
     }
   ]
 }

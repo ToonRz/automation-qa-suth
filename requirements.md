@@ -14,6 +14,7 @@
 - หยุด bot ผ่าน launchd ก่อนสลับ checkout/dependencies แล้วเริ่มใหม่เฉพาะถ้าเครื่องนั้นเปิด bot อยู่เดิม; เครื่องสำรองยังหยุดอยู่. สลับหรือ bootstrap ไม่สำเร็จให้พยายามคืน source/dependencies/cache และเริ่ม bot เดิม
 - ใช้ detached HEAD ของ release; log `updater.log`; lock ป้องกัน updater ซ้อน; ทุก subprocess/network มี timeout. ไม่มี dependency ใหม่, ไม่มีการจองจริงหรือส่ง Telegram ระหว่างทดสอบ updater
 - เป็น scheduled update ไม่ใช่ crash-atomic deployment; bootstrap สำเร็จยืนยันได้แค่ launchd รับงาน ไม่รับรอง Telegram/network health. หาก process/เครื่องดับระหว่างสลับ ให้ recovery ตาม README ก่อนเปิด updater อีกครั้ง
+- เพิ่ม `.example` ครบสำหรับ accounts, users, court-id cache, run-state และ `.env` พร้อมคู่มือ migration ให้ agent เครื่องอื่น: รักษาค่าเดิมและลำดับ users/accounts/สนาม, สำรองก่อนแก้, ไม่คัดลอกตัวอย่างทับ config จริง และถามก่อนเมื่อ legacy court รายบัญชีไม่เทียบเท่า priority กลาง (ผู้ใช้อนุมัติ 2026-10-19)
 
 ---
 

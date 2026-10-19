@@ -1,0 +1,10 @@
+{
+  "COURT_PRIORITY": ["COPY_EXISTING_COURT_PRIORITY_IN_ORDER"],
+  "accounts": [
+    {
+      "username": "COPY_EXISTING_USERNAME",
+      "password": "COPY_EXISTING_PASSWORD",
+      "slot": "COPY_EXISTING_SLOT"
+    }
+  ]
+}
