@@ -74,8 +74,12 @@ fi
 step "2/7 ดึง repo → $REPO_DIR"
 
 if [[ -d "$REPO_DIR/.git" ]]; then
-  git -C "$REPO_DIR" pull --ff-only
-  ok "pull เรียบร้อย"
+  if git -C "$REPO_DIR" symbolic-ref --quiet HEAD >/dev/null; then
+    git -C "$REPO_DIR" pull --ff-only
+    ok "pull เรียบร้อย"
+  else
+    ok "ใช้ release checkout ปัจจุบัน (detached HEAD); updater ดูแลเวอร์ชันให้"
+  fi
 else
   mkdir -p "$(dirname "$REPO_DIR")"
   git clone "$REPO_URL" "$REPO_DIR"
@@ -192,6 +196,10 @@ PLIST_EOF
 chmod 600 "$PLIST"
 plutil -lint "$PLIST" >/dev/null || die "plist ที่สร้างมา format ผิด"
 ok "$PLIST (KeepAlive + caffeinate -disu, path ชี้ $REPO_DIR)"
+
+# A separate hourly agent also updates standby clones, without starting their bot.
+step "ติดตั้งตัวอัปเดต GitHub Release อัตโนมัติ (01:00–05:59 Bangkok)"
+node scripts/auto-update.cjs --install
 
 # --------------------------------------------------------------------- start
 

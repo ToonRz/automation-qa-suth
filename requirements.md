@@ -3,6 +3,20 @@
 
 ---
 
+## Operational addition — automatic releases (2026-10-19, user-approved)
+
+ผู้ใช้อนุมัติให้เพิ่มระบบอัปเดตตาม GitHub Release อัตโนมัติ:
+
+- เครื่อง Mac แต่ละเครื่องติดตั้ง launchd updater แยกจาก bot ผ่าน `npm run update:install` (setup เครื่องใหม่ติดตั้งให้ด้วย); ตรวจทุกชั่วโมงและตอนโหลด agent แต่ตรวจเครือข่าย/ติดตั้งจริงเฉพาะ 01:00–05:59 Asia/Bangkok เพื่อไม่ชนรอบ 11:55–12:00 และการส่งผล
+- ใช้ latest published stable GitHub Release เท่านั้น, tag รูปแบบ `vMAJOR.MINOR.PATCH`; ไม่ตาม branch HEAD, draft หรือ prerelease. ถ้า commit ปัจจุบันไม่ใช่ ancestor ของ release ให้หยุด (ไม่ downgrade / ทับ local commits)
+- ก่อนหยุด bot: fetch tag, เตรียม source/dependencies ด้วย `npm ci` และตรวจ `tsc --noEmit` ในโฟลเดอร์ชั่วคราว; failure/network timeout ไม่เปลี่ยน runtime เดิม. ตรวจช่วงเวลาและ local changes ซ้ำก่อนสลับ
+- ไม่ทับ source ที่แก้ค้าง; ยกเว้น runtime cache `config/court-ids.json` ซึ่งเก็บเนื้อหาเดิมไว้. เก็บ `.env`, users/accounts/run-state, reports, screenshots และ ignored files ของเครื่องนั้น; release ที่ track runtime secrets/data ถูกปฏิเสธ
+- หยุด bot ผ่าน launchd ก่อนสลับ checkout/dependencies แล้วเริ่มใหม่เฉพาะถ้าเครื่องนั้นเปิด bot อยู่เดิม; เครื่องสำรองยังหยุดอยู่. สลับหรือ bootstrap ไม่สำเร็จให้พยายามคืน source/dependencies/cache และเริ่ม bot เดิม
+- ใช้ detached HEAD ของ release; log `updater.log`; lock ป้องกัน updater ซ้อน; ทุก subprocess/network มี timeout. ไม่มี dependency ใหม่, ไม่มีการจองจริงหรือส่ง Telegram ระหว่างทดสอบ updater
+- เป็น scheduled update ไม่ใช่ crash-atomic deployment; bootstrap สำเร็จยืนยันได้แค่ launchd รับงาน ไม่รับรอง Telegram/network health. หาก process/เครื่องดับระหว่างสลับ ให้ recovery ตาม README ก่อนเปิด updater อีกครั้ง
+
+---
+
 ## 1. ภาพรวม (Overview)
 
 ระบบ Playwright automation สำหรับจองสนามแบดมินตันบนเว็บ `https://susport.sc.su.ac.th/login.php`  

@@ -323,6 +323,72 @@ alias bot-logs='tail -f /Users/narawich/Documents/GitHub/automation-qa-suth/bot.
 
 ---
 
+## 10.1 อัปเดตอัตโนมัติจาก GitHub Release (macOS)
+
+ติดตั้งครั้งเดียวบน **แต่ละเครื่อง** หลังนำโค้ดชุดนี้ไปไว้ใน clone แล้ว:
+
+```bash
+cd ~/Documents/GitHub/automation-qa-suth
+git pull --ff-only origin main
+npm run update:install
+npm run update:check
+```
+
+เปลี่ยน path ใน `cd` ให้ตรงกับ clone ของเครื่องนั้น คำสั่งนี้ใช้กับเครื่องที่ติดตั้งโปรเจคและ Node ไว้แล้ว
+ถ้า Git แจ้งว่า local changes ชนกัน ให้เก็บงานก่อนแล้วลองใหม่ ไม่ต้องลบ `.env` หรือ config
+ผลจาก `update:check` ควรเป็น `Latest published release: v0.2.0` (หรือ release ใหม่กว่า)
+ดูเวอร์ชันที่เผยแพร่ได้ที่ [Latest release](https://github.com/ToonRz/automation-qa-suth/releases/latest)
+
+`setup-new-machine.sh` ติดตั้ง updater ให้ด้วย เครื่องเดิมต้องรันคำสั่งด้านบนเองหนึ่งครั้ง
+ตัว checker เป็น launchd agent `com.toon.court-booking-updater` แยกจาก bot ใช้ Node path ของเครื่องตอนติดตั้ง
+ตรวจทุกชั่วโมงและตอนโหลด agent แต่ทำงานกับ release เฉพาะ **01:00–05:59 น. Asia/Bangkok**;
+นอกช่วงนี้จะเลื่อนโดยไม่เรียก GitHub. `update:check` ตรวจ release ได้ทุกเวลาและไม่สลับโค้ด
+เครื่องต้องเปิดและ user ต้อง login อยู่; หากหลับข้ามช่วงนี้จะรอช่วงปลอดภัยวันถัดไป
+
+เมื่อมี release ใหม่ ตัวอัปเดตจะ fetch tag, เตรียม source และ `npm ci` ในโฟลเดอร์ชั่วคราว แล้วตรวจ TypeScript
+ก่อนหยุด bot เพื่อสลับ source/dependencies และเริ่มใหม่ เครื่องสำรองที่ bot หยุดอยู่จะยังหยุดอยู่
+ไม่แก้ `.env`, `config/users.json`, `config/accounts.json`, run-state, reports หรือ screenshots;
+`config/court-ids.json` เก็บ cache ของเครื่องเดิม แม้ไฟล์นี้มีการแก้ระหว่างใช้งาน
+ถ้ามี source อื่นแก้ค้างหรือ untracked files จะข้ามการอัปเดต ให้ commit/stash งานนั้นเองก่อน
+หากติดตั้ง dependency / typecheck ไม่ผ่าน จะยังใช้ runtime เดิม; หากสลับหรือสั่ง launchd เริ่มไม่สำเร็จจะพยายาม rollback
+การเริ่มผ่าน launchd สำเร็จไม่ได้ตรวจสุขภาพ Telegram หรือรับประกันว่า process ใหม่จะไม่ crash ภายหลัง
+
+**สร้าง release ให้เครื่องอื่นตาม**: commit/push โค้ดที่ทดสอบแล้ว จากนั้นสร้าง tag เช่น `v1.0.0`
+และ Publish release ใน [GitHub Releases](https://github.com/ToonRz/automation-qa-suth/releases/new)
+โดยตั้งเป็น Latest release. ใช้ tag `vMAJOR.MINOR.PATCH`, ไม่เลือก prerelease/draft
+ตาม [GitHub API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) tag อย่างเดียวที่ยังไม่ publish release จะไม่ถูกเลือก
+release ต้องมี `package-lock.json` และ commit ต้องต่อจาก HEAD ของเครื่องปลายทาง; updater จะไม่ downgrade หรือทับ local commits
+หลังอัปเดต clone จะอยู่แบบ detached HEAD ที่ release commit — เครื่องพัฒนาที่จะทำงานต่อให้หยุด updater ก่อนแล้วค่อย switch branch
+
+Private repo ต้องมีสิทธิ์อ่านทั้ง Git และ GitHub Releases API ใน session ที่ไม่ต้องตอบ prompt
+ตัว updater ใช้ `GITHUB_TOKEN` / `GH_TOKEN` จาก environment ของ launchd หรือ HTTPS credential helper ของ Git (เช่น macOS Keychain)
+หากใช้ GitHub CLI อยู่แล้ว ใช้ `gh auth setup-git` เพื่อให้ Git credential helper ใช้บัญชีที่ login ไว้ได้
+SSH key อย่างเดียวไม่ยืนยันตัวตนให้ Releases API; `404` อาจหมายถึงไม่มี published release หรือไม่มีสิทธิ์อ่าน
+ไม่ต้องใส่ GitHub token ลง source หรือ bot config
+
+ตรวจสถานะและปิด updater:
+
+```bash
+launchctl print gui/$UID/com.toon.court-booking-updater
+tail -50 updater.log
+launchctl bootout gui/$UID/com.toon.court-booking-updater
+```
+
+ตัว checker จะรับโค้ดใหม่ตาม release หลัง activation สำเร็จด้วย
+เมื่อเปลี่ยน Node path ให้รัน `npm run update:install` อีกครั้ง
+เปิดใหม่ด้วยคำสั่งเดียวกัน; ต้องการปิดถาวรให้ลบ
+`~/Library/LaunchAgents/com.toon.court-booking-updater.plist` หลัง bootout
+
+**Recovery**: หากเครื่องดับ/process ถูก kill กลาง update จะมี `.git/court-auto-update.lock`
+ตัว updater จะไม่ทำงานซ้อนจนกว่าจะตรวจสอบและลบ lock เอง
+ให้ bootout updater ก่อน ตรวจ `git status`, `git reflog` และ `updater.log`
+หากมีโฟลเดอร์ `.court-release-*` ข้าง repo ให้เก็บไว้ก่อน โดย `previous-node_modules` คือ dependency เดิม
+หยุด bot ก่อนคืน checkout/dependencies, เก็บ runtime cache ไว้, แล้วค่อย bootstrap bot อีกครั้งเมื่อพร้อม
+เมื่อตรวจแล้วว่าไม่มี updater ค้างอยู่ ให้ใช้ `rmdir .git/court-auto-update.lock` แล้วติดตั้ง updater ใหม่
+ไม่มีการใช้ `git reset --hard` / `git clean` หรือ stash งานของผู้ใช้โดยอัตโนมัติ
+
+ทดสอบเฉพาะ updater: `npm run test:auto-update` — ใช้ Git repo ชั่วคราวและจำลอง GitHub/npm/launchd ไม่แตะบอทจริง
+
 ## 11. Troubleshooting
 
 | อาการ | สาเหตุ / แก้ |
