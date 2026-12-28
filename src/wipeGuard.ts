@@ -103,59 +103,100 @@ export async function fetchReservationSnapshot(
   page: Page,
   timeoutMs = SNAPSHOT_FETCH_TIMEOUT_MS
 ): Promise<ReservationSnapshot | null> {
+  return readReservationSnapshot(page, timeoutMs);
+}
+
+/** Navigate once after the hold, even if a previous submit left this page on
+ *  reservations.php. Verify the very same document used for the screenshot.
+ *  Never reuse a poll or another account's session. */
+export async function finalReservationSnapshot(
+  page: Page,
+  onProofReady: () => void
+): Promise<ReservationSnapshot | null> {
+  const target = new URL('reservations.php', page.url());
+  let capturing = false;
+  const ready = () => {
+    capturing = true;
+    onProofReady();
+  };
+  const proof = await readReservationSnapshot(page, SNAPSHOT_FETCH_TIMEOUT_MS, { target, ready });
+  if (proof) return proof;
+  // One retry within the former two-request budget. If navigation failed,
+  // retry the proof page too. Never navigate away mid-screenshot.
+  return capturing
+    ? fetchReservationSnapshot(page)
+    : readReservationSnapshot(page, SNAPSHOT_FETCH_TIMEOUT_MS, { target, ready });
+}
+
+async function readReservationSnapshot(
+  page: Page,
+  timeoutMs: number,
+  proofPage?: { target: URL; ready: () => void }
+): Promise<ReservationSnapshot | null> {
   const issuedAt = Date.now();
   try {
+    if (proofPage) {
+      const url = proofPage.target;
+      url.searchParams.set('_verify', String(issuedAt));
+      const response = await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      if (!response?.ok() || response.url() !== url.href || page.url() !== url.href) return null;
+      proofPage.ready();
+    }
     const res = await page.evaluate(
-      async ({ timeoutMs: ms, header }) => {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), ms);
-        try {
-          const r = await fetch('reservations.php', {
-            credentials: 'same-origin',
-            cache: 'no-store',
-            signal: ctrl.signal,
-          });
-          const text = await r.text();
-          if (!r.ok || !text.includes(header)) return null;
-          const doc = new DOMParser().parseFromString(text, 'text/html');
-          const cellTexts = (tr: Element): string[] =>
-            Array.from(tr.querySelectorAll('th, td')).map((c) => (c.textContent ?? '').trim());
-          for (const table of Array.from(doc.querySelectorAll('table'))) {
-            const trs = Array.from(table.querySelectorAll('tr'));
-            // The header row is found by its labels, <th> or plain <td> alike —
-            // the live markup has never been captured, only screenshots.
-            const headRow = trs.find((tr) => {
-              const t = cellTexts(tr);
-              return t.includes('ชื่อผู้ใช้') && t.includes('สนาม');
+      async ({ timeoutMs: ms, header, proof }) => {
+        let doc: Document;
+        if (proof) {
+          if (!document.body?.textContent?.includes(header)) return null;
+          doc = document;
+        } else {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), ms);
+          try {
+            const r = await fetch('reservations.php', {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: ctrl.signal,
             });
-            if (!headRow) continue;
-            const heads = cellTexts(headRow);
-            const userCol = heads.indexOf('ชื่อผู้ใช้');
-            const courtCol = heads.indexOf('สนาม');
-            const slotCol = heads.indexOf('เวลา');
-            const noCol = heads.indexOf('ลำดับการจอง');
-            const rows: { user: string; court: string; slot: string; no: string }[] = [];
-            for (const tr of trs) {
-              if (tr === headRow) continue;
-              const cells = cellTexts(tr);
-              if (cells.length <= Math.max(userCol, courtCol)) continue;
-              rows.push({
-                user: cells[userCol],
-                court: cells[courtCol],
-                slot: slotCol >= 0 ? cells[slotCol] ?? '' : '',
-                no: noCol >= 0 ? cells[noCol] ?? '' : '',
-              });
-            }
-            return rows;
+            const text = await r.text();
+            if (!r.ok || !text.includes(header)) return null;
+            doc = new DOMParser().parseFromString(text, 'text/html');
+          } finally {
+            clearTimeout(timer);
           }
-          return null; // reservations page without the bookings table
-        } catch {
-          return null;
-        } finally {
-          clearTimeout(timer);
         }
+        const cellTexts = (tr: Element): string[] =>
+          Array.from(tr.querySelectorAll('th, td')).map((c) => (c.textContent ?? '').trim());
+        for (const table of Array.from(doc.querySelectorAll('table'))) {
+          const trs = Array.from(table.querySelectorAll('tr'));
+          // The header row is found by its labels, <th> or plain <td> alike —
+          // the live markup has never been captured, only screenshots.
+          const headRow = trs.find((tr) => {
+            const t = cellTexts(tr);
+            return t.includes('ชื่อผู้ใช้') && t.includes('สนาม');
+          });
+          if (!headRow) continue;
+          const heads = cellTexts(headRow);
+          const userCol = heads.indexOf('ชื่อผู้ใช้');
+          const courtCol = heads.indexOf('สนาม');
+          const slotCol = heads.indexOf('เวลา');
+          const noCol = heads.indexOf('ลำดับการจอง');
+          const rows: { user: string; court: string; slot: string; no: string }[] = [];
+          for (const tr of trs) {
+            if (tr === headRow) continue;
+            const cells = cellTexts(tr);
+            if (cells.length <= Math.max(userCol, courtCol)) continue;
+            rows.push({
+              user: cells[userCol],
+              court: cells[courtCol],
+              slot: slotCol >= 0 ? cells[slotCol] ?? '' : '',
+              no: noCol >= 0 ? cells[noCol] ?? '' : '',
+            });
+          }
+          return rows;
+        }
+        return null; // reservations page without the bookings table
       },
-      { timeoutMs, header: RESERVATION_PAGE_HEADER }
+      { timeoutMs, header: RESERVATION_PAGE_HEADER, proof: !!proofPage }
     );
     return res ? { issuedAt, receivedAt: Date.now(), rows: res } : null;
   } catch {
@@ -175,6 +216,14 @@ export interface GuardCourt {
   value: string;
 }
 
+interface SlotPlan {
+  displaySlot: string;
+  snapshot?: ReservationSnapshot;
+  free: GuardCourt[];
+  starts: number[];
+  assigned: number;
+}
+
 interface PollPage {
   page: Page;
   busy: boolean;
@@ -182,13 +231,6 @@ interface PollPage {
 }
 
 const rowKey = (r: ReservationRow): string => `${r.user}|${r.court}|${r.slot}|${r.no}`;
-
-function rotate<T>(list: T[], k: number): T[] {
-  const n = list.length;
-  if (n === 0) return [];
-  const r = ((k % n) + n) % n;
-  return [...list.slice(r), ...list.slice(0, r)];
-}
 
 /**
  * One per noon batch. Accounts register their page when their first wave is
@@ -203,10 +245,12 @@ export class WipeGuard {
   latest: ReservationSnapshot | null = null;
 
   private readonly courtOrder: string[];
-  private readonly members = new Map<string, GuardMember>();
+  private readonly members = new Map<string, GuardMember & { plan: SlotPlan }>();
   private readonly pages = new Map<string, PollPage>();
   private waiters: { after: number; resolve: (s: ReservationSnapshot | null) => void }[] = [];
   private readonly courtStats = new Map<string, { success: number; dbError: number }>();
+  // Fallback only. Hold still receives the completed attempt history once.
+  private readonly retryErrors = new Map<string, { users: Set<string>; retryAllowed: boolean }>();
   /** Courts that held a row in any snapshot — someone could book them today. */
   private readonly courtsWithRows = new Set<string>();
   private inFlight = 0;
@@ -227,7 +271,15 @@ export class WipeGuard {
     this.fireAt = opts.fireAt;
     this.deadline = opts.fireAt + (opts.holdMs ?? wipeHoldMs());
     this.courtOrder = opts.courtOrder;
-    for (const m of opts.members) this.members.set(m.username, m);
+    const plans = new Map<string, SlotPlan>();
+    for (const m of opts.members) {
+      let plan = plans.get(m.slot);
+      if (!plan) {
+        plan = { displaySlot: m.slot.replace('_', ' - ') + ' น.', free: [], starts: [], assigned: 0 };
+        plans.set(m.slot, plan);
+      }
+      this.members.set(m.username, { ...m, plan });
+    }
     this.schedule(Math.max(0, opts.fireAt + WATCH_START_MS - Date.now()));
     this.deadlineTimer = setTimeout(
       () => this.stop('hold window over'),
@@ -271,6 +323,10 @@ export class WipeGuard {
   isCourtDead(label: string): boolean {
     const s = this.courtStats.get(label);
     if (!s || s.dbError < COURT_DEAD_MIN_ERRORS || s.success > 0) return false;
+    return this.onlyCourtFailing(label);
+  }
+
+  private onlyCourtFailing(label: string): boolean {
     if (this.courtsWithRows.has(label)) return false;
     const otherWorks =
       [...this.courtsWithRows].some((l) => l !== label) ||
@@ -278,23 +334,76 @@ export class WipeGuard {
     return otherWorks;
   }
 
-  /**
-   * Courts to try for `username`'s slot against `snap`, best first: the
-   * working courts (cached id, not dead) in COURT_PRIORITY order, rotated by
-   * the account's same-slot position so siblings start on different courts
-   * (rotating the WORKING list, not the full one, keeps them apart when some
-   * courts are down), minus the courts where the slot is already taken.
-   */
+  /** Record only explicit write failures, never a lost race or a timeout.
+   *  Separate from hold stats so one response cannot count twice. */
+  noteRetryError(label: string, user: string, reason: string | undefined): void {
+    if (failKind(reason) !== 'db-error') return;
+    let evidence = this.retryErrors.get(label);
+    if (!evidence) {
+      evidence = { users: new Set(), retryAllowed: true };
+      this.retryErrors.set(label, evidence);
+    }
+    evidence.users.add(user);
+  }
+
+  /** Called only for an otherwise eligible fallback. Preserve one existing
+   *  retry for a transient failure. No new request or waiting for its result. */
+  skipRetry(label: string): boolean {
+    const evidence = this.retryErrors.get(label);
+    if (!evidence || evidence.users.size < COURT_DEAD_MIN_ERRORS ||
+        this.courtStats.get(label)?.success || !this.onlyCourtFailing(label)) return false;
+    if (evidence.retryAllowed) {
+      evidence.retryAllowed = false;
+      return false;
+    }
+    return true;
+  }
+
+  /** Share the free list only within one slot and one poll. Only accounts
+   *  actually re-booking take a starting court; no wait for other accounts. */
   candidatesFor(username: string, snap: ReservationSnapshot): GuardCourt[] {
     const m = this.members.get(username);
     if (!m) return [];
-    const working = this.courtOrder.filter(
-      (label) => getCourtId(label) !== undefined && !this.isCourtDead(label)
-    );
-    const taken = new Set(snap.rows.filter((r) => r.slot === m.slot).map((r) => r.court));
-    return rotate(working, m.rotation)
-      .filter((label) => !taken.has(label))
-      .map((label) => ({ label, value: getCourtId(label)! }));
+    const plan = m.plan;
+    if (plan.snapshot !== snap) {
+      let taken: Set<string> | undefined;
+      for (const row of snap.rows) {
+        if (row.slot.charCodeAt(1) !== m.slot.charCodeAt(1)) continue;
+        if (row.slot === m.slot || row.slot === plan.displaySlot) {
+          (taken ??= new Set()).add(row.court);
+        }
+      }
+      const free: GuardCourt[] = [];
+      for (const label of this.courtOrder) {
+        if (taken?.has(label)) continue;
+        const value = getCourtId(label);
+        if (value !== undefined && !this.isCourtDead(label)) free.push({ label, value });
+      }
+      plan.free = free;
+      plan.starts = [];
+      plan.assigned = 0;
+      plan.snapshot = snap;
+    }
+
+    const { free, starts } = plan;
+    const n = free.length;
+    if (n < 2) return free;
+    // Prefer the assigned rotation, advancing past other active accounts.
+    // Reuse a start only after every free court has been assigned once.
+    let start = starts[m.rotation];
+    if (start === undefined) {
+      start = m.rotation % n;
+      while (starts.includes(start)) start = (start + 1) % n;
+      starts[m.rotation] = start;
+      if (++plan.assigned === n) {
+        starts.length = 0;
+        plan.assigned = 0;
+      }
+    }
+    if (start === 0) return free;
+    const candidates: GuardCourt[] = [];
+    for (let i = 0; i < n; i++) candidates.push(free[(start + i) % n]);
+    return candidates;
   }
 
   /** The newest snapshot issued after `after`, if there is one. */
@@ -403,7 +512,10 @@ export class WipeGuard {
         const range = nums.length ? ` (#${Math.min(...nums)}–#${Math.max(...nums)})` : '';
         const isWipe =
           vanished.length >= WIPE_MIN_VANISHED && vanished.length >= prev.rows.length * WIPE_MIN_SHARE;
-        if (isWipe && this.wipeAt === null) this.wipeAt = snap.issuedAt;
+        if (isWipe) {
+          this.retryErrors.clear();
+          this.wipeAt ??= snap.issuedAt;
+        }
         console.log(
           `[wipe] ${isWipe ? 'WIPE detected' : 'rows vanished'} at +${this.since(snap.issuedAt)}ms: ` +
             `${vanished.length} of ${prev.rows.length} row(s) gone${range}, ${snap.rows.length} left` +

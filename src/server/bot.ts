@@ -46,6 +46,7 @@ import {
   AccountResult,
   User,
 } from './userStore';
+import { isBookableAccount } from './configLoader';
 import { runPrewarmedBatch, runStandard } from './bookingEngine';
 import type { EngineResult } from './bookingEngine';
 import type { BookingResult } from '../bookingFlow';
@@ -151,12 +152,8 @@ const COURTS_AVAILABLE = [
   'แบดมินตัน6',
 ];
 
-// Slots available in the booking dropdown. Per user spec (2026-07-07):
-// evening slots plus the 16:30 early slot — only the 22:00 outer slot is
-// excluded (22:00 is past curfew / outside operating hours on the site).
+// Offer only the evening slots that can be booked.
 const SLOTS_AVAILABLE = [
-  '16:30_17:30',
-  '17:30_18:30',
   '18:30_19:30',
   '19:30_20:30',
   '20:30_21:30',
@@ -698,6 +695,11 @@ bot.on('text', async (ctx) => {
         await reply('📭 <b>ยังไม่มีบัญชีสำหรับจอง</b>\n\n➕ /add — เพิ่มบัญชี');
         return;
       }
+      const accountCount = user.accounts.filter(isBookableAccount).length;
+      if (!accountCount) {
+        await reply('⚠️ <b>ไม่มีบัญชีที่จองได้</b>\n\nช่วงเวลาที่ตั้งไว้ไม่อยู่ในช่วงที่เปิดจอง\n\n✏️ /useredit — เปลี่ยนช่วงเวลา');
+        return;
+      }
       // cron=on friend is auto-booked at noon — /book is redundant. Tell them
       // instead of silently setting a flag the scheduler will ignore.
       // Owner is unaffected (always auto-booked).
@@ -708,7 +710,7 @@ bot.on('text', async (ctx) => {
       markPending(ctx.chat.id, true);
       const target = nextNoon();
       const diff = target.getTime() - Date.now();
-      await reply(`✅ <b>รับคำขอจองแล้ว</b>\n\n🏸 จำนวน <b>${user.accounts.length} บัญชี</b>\n🕛 รอบจอง <b>${target.toTimeString().slice(0, 5)} น.</b>\n` +
+      await reply(`✅ <b>รับคำขอจองแล้ว</b>\n\n🏸 จำนวน <b>${accountCount} บัญชี</b>\n🕛 รอบจอง <b>${target.toTimeString().slice(0, 5)} น.</b>\n` +
         `⏳ อีก ${formatDuration(diff)}\n\nระบบจะแจ้งผลในแชตนี้\n\n/cancel — ยกเลิกคำขอ`);
       return;
     }
@@ -961,11 +963,14 @@ async function runScheduledBooking(): Promise<void> {
   //     optInFriends  — cron OFF → booked only if they sent /book (pending_booking=true)
   // Skip-with-DM applied to whichever user disabled cron between filter and fire.
   // DEEP_PREWARM env var picks the run-mode for BOTH owner and friend uniformly.
-  const owner = getOwner();
-  const autoFriends = getAllUsers().filter(
+  // Filter before notices, group offsets and rotations. Leave /useredit and
+  // the original account data intact, including users with only excluded slots.
+  const users = getAllUsers().map((u) => ({ ...u, accounts: u.accounts.filter(isBookableAccount) }));
+  const owner = users.find((u) => u.role === 'owner');
+  const autoFriends = users.filter(
     (u) => u.role === 'friend' && isCronEnabled(u.chat_id) && u.accounts.length > 0
   );
-  const optInFriends = getAllUsers().filter(
+  const optInFriends = users.filter(
     (u) =>
       u.role === 'friend' &&
       !isCronEnabled(u.chat_id) &&
@@ -1177,7 +1182,7 @@ async function watchdogTick(): Promise<void> {
   try {
     await checkMissedNoon({
       shouldRunToday: () =>
-        getAllUsers().some((u) => isCronEnabled(u.chat_id) && u.accounts.length > 0),
+        getAllUsers().some((u) => isCronEnabled(u.chat_id) && u.accounts.some(isBookableAccount)),
       send: async (text) => {
         const owner = getOwner();
         if (!owner) {

@@ -225,6 +225,15 @@ function testSlotDeconflictionMath(): void {
   const sameSlot = ['u1', 'u2', 'u3', 'u4', 'u5', 'u6'].map((u) => acc(u, '21:30_22:30'));
   const firsts = computeSlotRotations(sameSlot).map((k) => rotateCourts(P, k)[0]);
   assert.equal(new Set(firsts).size, 6);
+
+  // Six accounts, five courts. A failed prewarm must not consume a
+  // distinct target while two ready accounts wrap to the same court.
+  const available = P.filter((_, i) => i !== 1);
+  const deferred = new Set([4]);
+  const planned = computeSlotRotations(sameSlot, deferred);
+  const ready = planned.filter((_, i) => !deferred.has(i));
+  assert.equal(new Set(ready.map((k) => rotateCourts(available, k)[0])).size, 5);
+  assert.equal(planned[4], 5);
 }
 
 async function main(): Promise<void> {

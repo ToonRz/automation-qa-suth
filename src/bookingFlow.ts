@@ -29,7 +29,7 @@ import { Browser, BrowserContext, Dialog, Locator, Page, chromium } from 'playwr
 import * as fs from 'fs';
 import * as path from 'path';
 import { getCourtId, updateCourtIds } from './courtIdCache';
-import { WipeGuard, failKind, fetchReservationSnapshot } from './wipeGuard';
+import { WipeGuard, failKind, finalReservationSnapshot } from './wipeGuard';
 
 export interface Account {
   username: string;
@@ -592,6 +592,7 @@ async function clickSubmitAndAwaitOutcome(
 // ---------- fetch submit path (SUBMIT_VIA=fetch, the default) ----------
 
 interface PageFetchResult {
+  timing?: Record<string, number | boolean | null>;
   ok: boolean;
   error?: string;
   status?: number;
@@ -623,7 +624,8 @@ async function setSelectionAndSubmitViaFetch(
   page: Page,
   courtValue: string | null,
   courtLabel: string,
-  slot: string
+  slot: string,
+  collectTiming: boolean
 ): Promise<PageFetchResult> {
   return await page.evaluate(
     async (args) => {
@@ -661,6 +663,41 @@ async function setSelectionAndSubmitViaFetch(
       // is built — nothing is awaited before the fetch goes out.
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), args.timeoutMs);
+      let headers: number | null = null;
+      // Read the current fetch only, after consuming the body. No observer,
+      // extra request or wait on the dispatch path. Missing detail is not 0.
+      const measure = (end: number) => {
+        if (!args.collectTiming) return undefined;
+        const ms = (n: number) => Math.round(n * 10) / 10;
+        const timing: Record<string, number | boolean | null> = {
+          started_at_ms: Math.round(performance.timeOrigin + started),
+          fetch_ms: ms(end - started),
+          headers_ms: headers === null ? null : ms(headers - started),
+          body_ms: headers === null ? null : ms(end - headers),
+          pre_request_ms: null, dns_ms: null, connect_ms: null, tls_ms: null,
+          redirect_ms: null, ttfb_ms: null, download_ms: null,
+        };
+        try {
+          const url = new URL(action);
+          url.hash = '';
+          const entries = performance.getEntriesByName(url.href, 'resource') as PerformanceResourceTiming[];
+          const r = entries.at(-1);
+          if (r && r.initiatorType === 'fetch' && r.startTime >= started &&
+              r.requestStart > 0 && r.responseStart >= r.requestStart && r.responseEnd >= r.responseStart) {
+            // DNS, connection (including TLS) and redirects are components
+            // of pre_request, not additional time. TTFB is the final hop.
+            timing.pre_request_ms = ms(r.requestStart - started);
+            timing.dns_ms = ms(r.domainLookupEnd - r.domainLookupStart);
+            timing.connect_ms = ms(r.connectEnd - r.connectStart);
+            timing.tls_ms = r.secureConnectionStart > 0 ? ms(r.connectEnd - r.secureConnectionStart) : 0;
+            timing.redirect_ms = ms(r.redirectEnd - r.redirectStart);
+            timing.ttfb_ms = ms(r.responseStart - r.requestStart);
+            timing.download_ms = ms(r.responseEnd - r.responseStart);
+          }
+        } catch { /* Resource Timing must never change the booking outcome. */ }
+        return timing;
+      };
+      const started = performance.now();
       try {
         const res = await fetch(action, {
           method,
@@ -670,10 +707,14 @@ async function setSelectionAndSubmitViaFetch(
           redirect: 'follow',
           signal: ctrl.signal,
         });
+        headers = performance.now();
         const text = await res.text();
-        return { ok: true, status: res.status, url: res.url, text };
+        const timing = measure(performance.now());
+        if (timing) timing.redirected = res.redirected;
+        return { ok: true, status: res.status, url: res.url, text, timing };
       } catch (e) {
-        return { ok: false, error: ctrl.signal.aborted ? args.timeoutError : String(e) };
+        return { ok: false, error: ctrl.signal.aborted ? args.timeoutError : String(e),
+          timing: measure(performance.now()) };
       } finally {
         clearTimeout(timer);
       }
@@ -682,6 +723,7 @@ async function setSelectionAndSubmitViaFetch(
       courtValue,
       courtLabel,
       slot,
+      collectTiming,
       timeoutMs: SUBMIT_RESULT_TIMEOUT_MS,
       timeoutError: SUBMIT_TIMEOUT_ERROR,
     }
@@ -766,31 +808,36 @@ async function attemptBookingFetch(
     page,
     preselected ? null : court.value,
     court.label,
-    slot
+    slot,
+    tag === 'fetch_submit'
   );
-  if (!res.ok) {
-    const failed: AttemptOutcome = {
-      type: 'submit-fail',
-      reason: `fetch submit failed: ${res.error ?? 'unknown'}`,
-    };
-    if (res.error !== SUBMIT_TIMEOUT_ERROR) return failed;
-    // No answer within the ceiling — but the POST may still have been
-    // accepted server-side. Check reservations BEFORE the caller moves on to
-    // another court, or a slow success becomes a double booking.
-    const outcome = confirm ? await confirmViaReservationsIfUnclear(page, username, failed) : failed;
+  const evaluatedAt = Date.now();
+  const timeout = res.error === SUBMIT_TIMEOUT_ERROR;
+  let outcome: AttemptOutcome = res.ok
+    ? classifyOutcome(res.url ?? page.url(), res.text ?? '', username, extractAlertMessages(res.text ?? ''))
+    : { type: 'submit-fail', reason: `fetch submit failed: ${res.error ?? 'unknown'}` };
+  let verifyMs: number | null = null;
+  // Even a timed-out POST may have booked. Keep the existing check before retry.
+  if (confirm && (res.ok || timeout) && outcome.type !== 'success') {
+    const before = performance.now();
+    outcome = await confirmViaReservationsIfUnclear(page, username, outcome);
+    verifyMs = Math.round((performance.now() - before) * 10) / 10;
+  }
+  const totalMs = Date.now() - t0;
+  if (res.ok || timeout) {
     console.log(
       `[perf] ${username} ${tag} court=${court.label} slot=${slot} ` +
-        `post=${Date.now() - t0}ms status=- outcome=${outcome.type} (${SUBMIT_TIMEOUT_ERROR})`
+        `post=${totalMs}ms status=${res.status ?? '-'} outcome=${outcome.type}` +
+        (timeout ? ` (${SUBMIT_TIMEOUT_ERROR})` : '')
     );
-    return outcome;
   }
-  const alerts = extractAlertMessages(res.text ?? '');
-  let outcome = classifyOutcome(res.url ?? page.url(), res.text ?? '', username, alerts);
-  if (confirm) outcome = await confirmViaReservationsIfUnclear(page, username, outcome);
-  console.log(
-    `[perf] ${username} ${tag} court=${court.label} slot=${slot} ` +
-      `post=${Date.now() - t0}ms status=${res.status ?? '-'} outcome=${outcome.type}`
-  );
+  if (tag === 'fetch_submit') {
+    console.log(`[network] ${username} ${JSON.stringify({
+      court: court.label, slot, status: res.status ?? null, outcome: outcome.type,
+      timeout, dispatch_at_ms: t0, evaluate_ms: evaluatedAt - t0, ...res.timing,
+      verify_ms: verifyMs, total_ms: totalMs,
+    })}`);
+  }
   return outcome;
 }
 
@@ -1194,7 +1241,8 @@ async function holdForWipe(
   result: BookingResult,
   account: Account,
   guard: WipeGuard,
-  firstBooked: { label: string; value?: string } | null
+  firstBooked: { label: string; value?: string } | null,
+  onProofReady: () => void
 ): Promise<void> {
   const user = account.username;
   const firstWave = result.status;
@@ -1301,7 +1349,7 @@ async function holdForWipe(
   // Never a snapshot the guard took earlier: a row seen at +1.5s can be wiped
   // at +2s, and if every poll after that failed, the old snapshot would pass
   // a deleted booking as proof. Bounded by the snapshot's own fetch timeout.
-  const snap = await fetchReservationSnapshot(page);
+  const snap = await finalReservationSnapshot(page, onProofReady);
   const mine = snap?.rows.find((r) => r.user === user) ?? null;
   result.verification = {
     checked_at: snap ? new Date(snap.issuedAt).toISOString() : null,
@@ -1409,18 +1457,23 @@ export async function bookOneAccount(
   /** Every PASS/FAIL exit of a logged-in account goes through here. */
   const finish = async (): Promise<BookingResult> => {
     if (!guard || !page) return result;
+    const proofPage = page;
+    let proofShot: Promise<void> | undefined;
     if (result.status === 'PASS' || result.status === 'FAIL') {
       try {
-        await holdForWipe(page, result, account, guard, lastBooked);
+        await holdForWipe(page, result, account, guard, lastBooked, () => {
+          // Capture in parallel with the read-only table check on the same document.
+          proofShot = shoot(proofPage, screenshot).catch(() => {});
+        });
       } catch (err) {
         console.warn(`[wipe] ${account.username} hold aborted (${err}) — first-wave result kept`);
       }
     }
     guard.release(account.username);
-    // Deferred §7 proof: the reservations list as it stands after the hold.
+    // A completed hold already navigated to the fresh proof document.
     try {
-      if (!page.url().includes(RESERVATIONS_URL_MARKER)) await gotoReservationsProof(page);
-      await shoot(page, screenshot);
+      if (!result.verification && !page.url().includes(RESERVATIONS_URL_MARKER)) await gotoReservationsProof(page);
+      await (proofShot ?? shoot(page, screenshot));
     } catch {
       /* best-effort — a failed screenshot must not turn a verified result into ERROR */
     }
@@ -1507,6 +1560,7 @@ export async function bookOneAccount(
             ? outcome.reason
             : 'slot-not-available after deep-prewarm submit',
       });
+      if (outcome.type === 'submit-fail') guard?.noteRetryError(courtLabel, account.username, outcome.reason);
       // Only a failed fast-confirm is allowed to enter the slower discovery +
       // fallback path. Restore booking.php if the submit response navigated away.
       await resetToBookingPage(page);
@@ -1570,6 +1624,7 @@ export async function bookOneAccount(
           outcome: 'submit-fail',
           reason: outcome.type === 'submit-fail' ? outcome.reason : undefined,
         });
+        if (outcome.type === 'submit-fail') guard?.noteRetryError(cachedTarget.label, account.username, outcome.reason);
       }
 
       // Fall through: reload for the fresh post-reset dropdown, then the
@@ -1664,6 +1719,9 @@ export async function bookOneAccount(
     // page. We only need to navigate back to booking.php before the NEXT attempt.
     // On the first attempt we're already on booking.php — skip the reset.
     let onBookingPage = true;
+    // An unavailable dropdown entry is not a POST. Preserve the first
+    // eligible submit even on the standard (non-prewarmed) path.
+    let submitted = result.attempts.length > 0;
 
     outer: for (const court of courtsToTry) {
       if (Date.now() >= deadline) break;
@@ -1684,7 +1742,10 @@ export async function bookOneAccount(
           await resetToBookingPage(page);
           onBookingPage = true;
         }
+        if (submitted && guard && guard.skipRetry(court.label)) continue;
+        submitted = true;
         const graceOutcome = await attemptBooking(page, court, account.slot, account.username);
+        if (graceOutcome.type === 'submit-fail') guard?.noteRetryError(court.label, account.username, graceOutcome.reason);
         if (graceOutcome.type === 'success') {
           result.attempts.push({
             court: court.label,
@@ -1732,6 +1793,8 @@ export async function bookOneAccount(
         break outer;
       }
 
+      if (submitted && guard && guard.skipRetry(court.label)) continue;
+
       // Real path: fetch mode sets/injects the selections and POSTs the form
       // (page stays put, so retries need no reset); click mode selects the
       // dropdowns and clicks, navigating away on submit.
@@ -1739,6 +1802,7 @@ export async function bookOneAccount(
         await resetToBookingPage(page);
         onBookingPage = true;
       }
+      submitted = true;
       const outcome = await attemptBooking(page, court, slot, account.username);
       if (outcome.type === 'success') {
         result.attempts.push({ court: court.label, slot, outcome: 'success' });
@@ -1761,6 +1825,7 @@ export async function bookOneAccount(
         outcome: 'submit-fail',
         reason: outcome.type === 'submit-fail' ? outcome.reason : undefined,
       });
+      if (outcome.type === 'submit-fail') guard?.noteRetryError(court.label, account.username, outcome.reason);
       // submit-fail (race or other) — page is now off booking.php, must reset
       onBookingPage = false;
     }

@@ -1,6 +1,6 @@
 {
   "name": "court-booking-bot",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "description": "Playwright E2E booking bot for susport.sc.su.ac.th (9 parallel accounts, 12:00:00 trigger). Telegram bot interface for multi-user.",
   "scripts": {
@@ -18,6 +18,7 @@
     "bot:test-results": "NODE_OPTIONS=--dns-result-order=ipv4first ts-node src/server/testResultsNotices.ts",
     "bot:test-wizards": "ts-node src/server/testWizardHelpers.ts",
     "test:fast-confirm": "ts-node src/server/testFastConfirm.ts",
+    "test:perf": "node scripts/test-performance.cjs",
     "test:log-audit": "ts-node src/server/testLogAudit.ts",
     "test:wipe": "ts-node src/server/testLogAudit.ts w-wipe w-nowipe w-lost w-already w-stale-verify w-deadline w-click-deadline w-killswitch"
   },

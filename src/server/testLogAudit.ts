@@ -58,6 +58,9 @@ const COURT_IDS: Record<string, string> = {
   'แบดมินตัน5': '105',
   'แบดมินตัน6': '106',
 };
+const matrixFixture = process.argv[2] === 'matrix';
+const closedFixture = process.argv[2] === 'closed';
+if (closedFixture) delete COURT_IDS['แบดมินตัน2']; // missing from dropdown and cache
 const SLOTS = ['16:30_17:30', '17:30_18:30', '18:30_19:30', '19:30_20:30', '20:30_21:30', '21:30_22:30'];
 const FAKE_OWNER = { chat_id: 1, telegram_id: 1, display_name: 'mock-owner', role: 'owner', accounts: [] };
 
@@ -186,6 +189,9 @@ class MockSusport {
     return this.decide(user, court, slot) === 'ok';
   }
 
+  hiddenCourt?: string;
+  rejectLogin?: string;
+
   /** The site's booking decision; inserts the row on 'ok'. */
   private decide(user: string, court: string, slot: string): 'ok' | 'race' | 'already' | 'db-error' {
     if (this.plan.courtErrors.has(court)) return 'db-error';
@@ -257,7 +263,8 @@ class MockSusport {
         return html(LOGIN_HTML);
       case '/booking.php':
         // GET = reload; POST = the login form submit (action="booking.php").
-        return html(BOOKING_HTML);
+        return html(this.hiddenCourt ? BOOKING_HTML.replace(
+          `<option value="${COURT_IDS[this.hiddenCourt]}">${this.hiddenCourt}</option>`, '') : BOOKING_HTML);
       case '/get_reserved_times.php': {
         if (this.plan.reservedTimes === 'hang') return;
         const court = courtLabelOf(new URLSearchParams(body).get('court_id') ?? '');
@@ -457,6 +464,7 @@ for (const level of ['log', 'warn', 'error'] as const) {
       (level === 'warn' ? '[WARN] ' : level === 'error' ? '[ERROR] ' : '') +
       args.map(String).join(' ');
     h?.lines.push({ at: Date.now(), text });
+    if ((closedFixture || matrixFixture || process.argv[2] === 'perf') && level === 'log') return;
     rawWrite(`  ${new Date().toISOString().slice(11, 23)} ${text}\n`);
   };
 }
@@ -510,7 +518,12 @@ function wrapBrowser(browser: Browser, idx: number): void {
       return realClose(opts);
     };
     // Fails only when the context is already gone (browser closed meanwhile).
-    await ctx.route(`${SITE}/**`, (route) => forward(route, rec)).catch(() => {});
+    if (closedFixture || matrixFixture || process.argv[2] === 'perf') {
+      // Fail closed: never allow a browser request to escape the local mock.
+      await ctx.route('**/*', (route) => forward(route, rec));
+    } else {
+      await ctx.route(`${SITE}/**`, (route) => forward(route, rec)).catch(() => {});
+    }
     const realNewPage = ctx.newPage.bind(ctx);
     ctx.newPage = async () => {
       const page = await realNewPage();
@@ -540,6 +553,11 @@ async function forward(route: Route, rec: CtxRecord): Promise<void> {
   const body = req.postData() ?? '';
   if (req.method() === 'POST' && /(^|&)password=/.test(body)) {
     rec.user = new URLSearchParams(body).get('username');
+    if (matrixFixture && h.mock.rejectLogin === rec.user) {
+      await route.fulfill({ contentType: 'text/html', body:
+        LOGIN_HTML + "<script>history.replaceState(null, '', '/login.php')</script>" });
+      return;
+    }
   }
   const answer = await new Promise<{ status: number; type: string; body: Buffer } | null>(
     (resolve) => {
@@ -635,11 +653,17 @@ function assertS7(accounts: BookingResult[], n: number): void {
   }
 }
 
+function isAbnormalRunLine(text: string): boolean {
+  // Ignore only the negative flag. Other failures on the same line still count.
+  const message = text.startsWith('[network] ')
+    ? text.replace(/"timeout"\s*:\s*false(?=\s*[,}])/g, '')
+    : text;
+  return /timeout|did not settle|result-late|round CUT|fresh browser/i.test(message);
+}
+
 /** Invariants of a healthy run that the new bounds must never disturb. */
 function assertUntouchedNormalRun(): void {
-  const bad = h.lines.filter((l) =>
-    /timeout|did not settle|result-late|round CUT|fresh browser/i.test(l.text)
-  );
+  const bad = h.lines.filter((l) => isAbnormalRunLine(l.text));
   assert.deepEqual(bad.map((l) => l.text), [], 'no timeout / late / CUT / fresh-browser lines');
   assert.equal(h.launches.length, 1, 'one browser launch');
 }
@@ -659,6 +683,43 @@ function daysAgo(n: number): string {
 }
 
 const scenarios: Scenario[] = [
+  {
+    name: 'timeout-log',
+    about: 'Only a false network timeout flag is benign',
+    run: async () => {
+      assert.equal(isAbnormalRunLine('[network] mock-u1 {"timeout":false,"total_ms":20}'), false);
+      assert.equal(isAbnormalRunLine('[network] mock-u1 {"timeout":true}'), true);
+      assert.equal(isAbnormalRunLine('[network] mock-u1 {"timeout":false,"error":"submit timeout"}'), true);
+      assert.equal(isAbnormalRunLine('[perf] mock-u1 (submit timeout)'), true);
+      assert.equal(isAbnormalRunLine('[network] mock-u1 {"timeout":false} result-late'), true);
+    },
+  },
+  {
+    name: 'network-timing',
+    about: 'Separate delayed POST headers from verification and keep retries distinct',
+    run: async () => {
+      const { COURTS } = require('./configLoader') as typeof import('./configLoader');
+      h.mock.plan.courtErrors.add(COURTS[0]);
+      h.mock.plan.respondDelayMs = (_, n) => n === 0 ? 250 : 0;
+      process.env.WIPE_GUARD = '0';
+      try {
+        const res = await engine.runStandard(mockAccounts(1));
+        assert.equal(res.results[0].status, 'PASS');
+        const lines = h.find(/^\[network\] mock-u1 /);
+        assert.equal(lines.length, 2);
+        const [first, retry] = lines.map(l => JSON.parse(l.text.slice(l.text.indexOf('{'))));
+        assert.ok(first.headers_ms >= 240);
+        assert.ok(first.verify_ms > 0);
+        assert.equal(retry.verify_ms, null);
+        assert.ok(retry.started_at_ms > first.started_at_ms);
+        assert.ok(first.body_ms >= 0 && first.fetch_ms >= first.headers_ms);
+        assert.ok(first.ttfb_ms >= 240);
+        assert.equal(h.mock.postsBy('mock-u1').length, 2);
+      } finally {
+        delete process.env.WIPE_GUARD;
+      }
+    },
+  },
   {
     name: 'c-late',
     about: 'C: T-4m already past when the batch starts + slow launch + every prewarm fails → 1 outage DM, after round 1',
@@ -1145,6 +1206,82 @@ const scenarios: Scenario[] = [
     },
   },
   {
+    name: 'excluded-slots',
+    about: 'Exclude the two early slots and preserve the other accounts in order',
+    run: async () => {
+      const { isBookableAccount } = await import('./configLoader');
+      const accounts = SLOTS.map((slot) => ({ slot }));
+      assert.deepEqual(accounts.filter(isBookableAccount), accounts.slice(2));
+      assert.equal(isBookableAccount({ slot: '16.30_17.30' }), false);
+      assert.equal(isBookableAccount({ slot: '17.30_18.30' }), false);
+    },
+  },
+  {
+    name: 'w-slot-format',
+    about: 'W: exclude occupied courts for both live Thai display times and form values',
+    run: async () => {
+      const { WipeGuard } = await import('../wipeGuard');
+      const { updateCourtIds } = await import('../courtIdCache');
+      const courtOrder = Object.keys(COURT_IDS).slice(0, 3);
+      updateCourtIds(courtOrder.map((label) => ({ label, value: COURT_IDS[label] })));
+      const guard = new WipeGuard({
+        fireAt: Date.now(), courtOrder,
+        members: [
+          { username: 'me', slot: '18:30_19:30', rotation: 0 },
+          { username: 'next', slot: '18:30_19:30', rotation: 1 },
+          { username: 'third', slot: '18:30_19:30', rotation: 2 },
+          { username: 'later', slot: '19:30_20:30', rotation: 0 },
+        ],
+      });
+      try {
+        const rows = ['18:30 - 19:30 น.', '18:30_19:30', '19:30 - 20:30 น.'].map(
+          (slot, i) => ({ court: courtOrder[i], slot, user: 'other', no: String(i) })
+        );
+        const snap = { issuedAt: 1, receivedAt: 2, rows };
+        assert.deepEqual(guard.candidatesFor('me', snap).map((c) => c.label), [courtOrder[2]]);
+        const partial = { ...snap, rows: [rows[0]] };
+        const labels = (user: string) => guard.candidatesFor(user, partial).map((c) => c.label);
+        // Rotate the two free courts. A missing account must not reserve a start.
+        assert.deepEqual(labels('next'), [courtOrder[2], courtOrder[1]]);
+        assert.deepEqual(labels('third'), courtOrder.slice(1));
+        assert.deepEqual(labels('later'), courtOrder);
+        const fresh = { ...partial };
+        // Rotations 0 and 2 both prefer index 0 with two free courts.
+        assert.equal(guard.candidatesFor('me', fresh)[0].label, courtOrder[1]);
+        assert.equal(guard.candidatesFor('third', fresh)[0].label, courtOrder[2]);
+        assert.equal(guard.candidatesFor('next', fresh).length, 2, 'overflow still has both fallbacks');
+        assert.equal(rows[0].slot, '18:30 - 19:30 น.', 'keep original report text');
+        assert.deepEqual(guard.candidatesFor('me', { ...snap, rows: [] }).map((c) => c.label), courtOrder);
+      } finally {
+        guard.stop('slot format test');
+      }
+    },
+  },
+  {
+    name: 'w-spread',
+    about: 'W: three accounts re-book distinct remaining courts after outsiders take the first two',
+    run: async () => {
+      const { COURTS } = await import('./configLoader');
+      const accounts = mockAccounts(3);
+      const slot = accounts[0].slot;
+      process.env.WIPE_HOLD_SEC = '6';
+      process.env.PREWARM_LEAD_SEC = '55';
+      const target = new Date(Date.now() + 55_000);
+      h.mock.at(target.getTime() + WIPE_AFTER_MS, () => {
+        h.mock.wipe();
+        for (const court of COURTS.slice(0, 2)) h.mock.outsider('outside-' + court, court, slot);
+      });
+      const res = await engine.runPrewarmedBatch(accounts, target, { suppressAlerts: true });
+      assert.equal(h.mock.wipes.length, 1);
+      const posts = h.mock.requests.filter((q) => q.path === '/book_court.php' && q.at > h.mock.wipes[0]);
+      const targets = posts.map((q) => courtLabelOf(new URLSearchParams(q.body).get('court_id') ?? ''));
+      rawWrite('After wipe: ' + JSON.stringify(targets) + '\n');
+      assert.deepEqual(res.results.map((r) => r.status), ['PASS', 'PASS', 'PASS']);
+      assert.equal(posts.length, accounts.length, 'one re-book POST per account');
+      assert.equal(new Set(targets).size, accounts.length);
+    },
+  },
+  {
     name: 'w-wipe',
     about: 'W: site wipes every row at FIRE+2s → wiped PASSes re-book (lost court → next), POST queued past the cut kept, success answered after the cut re-booked, first-wave FAIL books after the wipe, dead court skipped; status = the list',
     run: async () => {
@@ -1228,6 +1365,16 @@ const scenarios: Scenario[] = [
       const res = await engine.runPrewarmedBatch(mockAccounts(3), target, { onAccountSettled });
       const firedAt = Date.parse(res.fired_at);
 
+      const holdEnd = target.getTime() + 4_000;
+      const finalGets = h.mock.requests.filter(
+        (q) => q.path === '/reservations.php' && q.method === 'GET' && q.at >= holdEnd
+      );
+      assert.equal(finalGets.length, 3, 'one final read per session, including screenshot');
+      for (const r of res.results) {
+        assert.equal(finalGets.filter((q) => q.user === r.username).length, 1);
+        assert.ok(Date.parse(String(r.verification?.checked_at)) >= holdEnd);
+        assert.ok(fs.statSync(r.screenshot).size > 0);
+      }
       assert.deepEqual(res.results.map((r) => r.status), ['PASS', 'PASS', 'PASS']);
       for (const r of res.results) {
         assert.equal(h.mock.postsBy(r.username).length, 1, `${r.username}: one POST`);
@@ -1304,6 +1451,34 @@ const scenarios: Scenario[] = [
       assert.equal(h.mock.postsBy('mock-u1').length, 2, 'one re-book submit, then stop');
       assert.ok(r.attempts.some((t) => t.reason === 'hold: already-booked'));
       assert.equal(r.verification?.hold_submits, 1);
+    },
+  },
+  {
+    name: 'w-final-retry',
+    about: 'A transient final 503 retries only that session, with no further booking POST',
+    run: async () => {
+      process.env.WIPE_HOLD_SEC = '4';
+      process.env.PREWARM_LEAD_SEC = '55';
+      const target = new Date(Date.now() + 55_000);
+      const holdEnd = target.getTime() + 4_000;
+      let failed = false;
+      h.mock.plan.reservationsDown = (user, at) => {
+        if (at < holdEnd || user !== 'mock-u1' || failed) return false;
+        failed = true;
+        return true;
+      };
+      const { results } = await engine.runPrewarmedBatch(mockAccounts(2), target, { suppressAlerts: true });
+      assert.ok(failed);
+      for (const r of results) {
+        const reads = h.mock.requests.filter(
+          (q) => q.user === r.username && q.path === '/reservations.php' && q.at >= holdEnd
+        );
+        assert.equal(reads.length, r.username === 'mock-u1' ? 2 : 1);
+        assert.equal(h.mock.postsBy(r.username).length, 1);
+        assert.equal(r.status, 'PASS');
+        assert.equal(r.verification?.row?.court, h.mock.rowOf(r.username)?.court);
+        assert.ok(fs.statSync(r.screenshot).size > 0);
+      }
     },
   },
   {
@@ -1462,8 +1637,296 @@ const scenarios: Scenario[] = [
   },
 ];
 
+// Local mock budgets, never production scheduling tolerances. Fixed so a
+// slower build cannot silently redefine the baseline. Initial 21-account
+// run: drift 0, first 23, spread 12, p95 58, re-book 120, proof 809 ms.
+// Allow headroom for browser scheduling and the 150 ms poll interval.
+const perfLimits = {
+  driftMs: 2, firstPostMs: 60, startSpreadMs: 40, postP95Ms: 150,
+  rebookMs: 350, finalMs: 1600,
+};
+
+function checkBudget(name: string, value: number, limit: number, unit = 'ms'): void {
+  assert.ok(Number.isFinite(value) && value >= 0 && value <= limit,
+    `performance regression: ${name}=${value.toFixed(2)} ${unit}, budget=${limit} ${unit}`);
+}
+
+// Use medians of warmed batches, not a single sub-millisecond call.
+// The 30/50-account cases exercise CPU work only, with no extra browsers.
+function measureBatch(run: () => number): number {
+  const samples: number[] = [];
+  let consumed = 0;
+  for (let i = 0; i < 40; i++) {
+    const start = performance.now();
+    for (let j = 0; j < 200; j++) consumed += run();
+    if (i >= 10) samples.push((performance.now() - start) * 1000 / 200);
+  }
+  assert.ok(consumed > 0);
+  return samples.sort((a, b) => a - b)[Math.floor(samples.length / 2)];
+}
+
+async function measureLocalWork(results: BookingResult[], slots: string[], courts: string[]) {
+  const { WipeGuard } = await import('../wipeGuard');
+  const { formatResultsForUser, formatSummaryForOwner, toAccountResult } = await import('./resultNotices');
+  const rows = slots.map((slot, i) => ({
+    user: 'outside-' + i, slot: slot.replace('_', ' - ') + ' น.', court: courts[0], no: String(i),
+  }));
+  for (const n of [21, 30, 50]) {
+    const accounts = mockAccounts(n).map((a, i) => ({ ...a, slot: slots[i % slots.length] }));
+    const rotations = engine.computeSlotRotations(accounts);
+    const members = accounts.map((a, i) => ({ username: a.username, slot: a.slot, rotation: rotations[i] }));
+    const guard = new WipeGuard({ fireAt: Date.now(), courtOrder: courts, members });
+    try {
+      const snap = { issuedAt: 1, receivedAt: 2, rows };
+      for (const slot of slots) {
+        const targets = members.filter(m => m.slot === slot).map(m => guard.candidatesFor(m.username, snap)[0].label);
+        assert.ok(!targets.includes(courts[0]));
+        assert.equal(new Set(targets.slice(0, courts.length - 1)).size, courts.length - 1,
+          'use every free court before repeating');
+      }
+      const pickUs = measureBatch(() => {
+        const next = { ...snap }; // simulate a new poll, shared only within this batch
+        let choices = 0;
+        for (const m of members) choices += guard.candidatesFor(m.username, next).length;
+        return choices;
+      });
+      const input = accounts.map((a, i) => ({ ...results[i % results.length], username: a.username, slot: a.slot }));
+      const noticesUs = measureBatch(() => {
+        const accounts = input.map(toAccountResult);
+        const messages = [
+          formatResultsForUser('mock', accounts, 'prewarm', 6000),
+          formatSummaryForOwner([{ user: 'mock', accounts }]),
+        ];
+        return JSON.stringify(messages).length;
+      });
+      rawWrite(`PERF ${n} accounts: pick=${pickUs.toFixed(2)} us, notices=${noticesUs.toFixed(2)} us\n`);
+      checkBudget('pick ' + n, pickUs, n * 0.2, 'us');
+      checkBudget('notices ' + n, noticesUs, n * 0.6, 'us');
+    } finally {
+      guard.stop('CPU benchmark complete');
+    }
+  }
+}
+
+// Only npm run test:perf opts into the timed fixture. Do not add machine
+// timing thresholds to the functional log-audit suite.
+async function performanceRun(): Promise<void> {
+  const slots = SLOTS.slice(-4);
+  const accounts = mockAccounts(21).map((a, i) => ({ ...a, slot: slots[i % slots.length] }));
+  const courts = Object.keys(COURT_IDS);
+  process.env.PREWARM_LEAD_SEC = '65';
+  process.env.WIPE_HOLD_SEC = '6';
+  const target = Date.now() + 65_000;
+  const end = target + 6_000;
+  h.mock.at(target + WIPE_AFTER_MS, () => {
+    h.mock.wipe();
+    // Leave exactly enough space: 6, 5, 5, 5. Rotating before filtering
+    // would make two accounts collide in each partially occupied slot.
+    for (const slot of slots.slice(1)) h.mock.outsider('other-' + slot, courts[0], slot);
+  });
+  const { settled, onAccountSettled } = collectSettled();
+  const run = await engine.runPrewarmedBatch(accounts, new Date(target), {
+    onAccountSettled, suppressAlerts: true,
+  });
+  const timings = h.find(/^\[network\] /).map(({ text }) => JSON.parse(text.slice(text.indexOf('{'))));
+  const posts = h.mock.requests.filter(q => q.path === '/book_court.php');
+  const finalGets = h.mock.requests.filter(q => q.path === '/reservations.php' && q.at >= end);
+  const wipe = h.mock.wipes[0];
+  const starts = timings.map(t => t.started_at_ms);
+  const p95 = (values: number[]) => values.sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
+  assert.notEqual(run.drift_ms, null);
+  const metrics = {
+    driftMs: run.drift_ms!,
+    firstPostMs: Math.min(...starts) - target,
+    startSpreadMs: Math.max(...starts) - Math.min(...starts),
+    postP95Ms: p95(timings.map(t => t.total_ms)),
+    rebookMs: Math.max(...posts.map(q => q.at)) - wipe,
+    finalMs: Math.max(...settled.map(s => s.at)) - end,
+  };
+  rawWrite('PERF ' + JSON.stringify({ ...metrics, posts: posts.length, finalGets: finalGets.length }) + '\n');
+  assert.equal(run.prewarm?.page_ready, accounts.length);
+  assert.equal(timings.length, accounts.length);
+  assert.ok(timings.every(t => Number.isFinite(t.total_ms) && t.outcome === 'success'));
+  assert.equal(h.launches.length, 1);
+  assert.equal(h.contexts.length, accounts.length);
+  assert.equal(h.dms.length, 0);
+  assert.ok(starts.every(Number.isFinite));
+  assert.equal(h.mock.wipes.length, 1);
+  assert.ok(h.has(/WIPE detected/));
+  assert.equal(settled.length, accounts.length);
+  assert.equal(posts.length, 2 * accounts.length);
+  assert.equal(finalGets.length, accounts.length);
+  for (const a of accounts) {
+    const submitted = h.mock.postsBy(a.username);
+    assert.equal(submitted.length, 2);
+    assert.ok(submitted[0].at >= target && submitted[0].at < wipe);
+    assert.ok(submitted[1].at >= wipe && submitted[1].at < end);
+    assert.equal(finalGets.filter(q => q.user === a.username).length, 1);
+    const r = run.results.find(r => r.username === a.username)!;
+    const row = h.mock.rowOf(a.username);
+    assert.ok(row && row.slot === a.slot);
+    assert.equal(r.status, 'PASS');
+    assert.equal(r.verification?.row?.court, row.court);
+    assert.ok(Date.parse(String(r.verification?.checked_at)) >= end);
+    assert.ok(fs.statSync(r.screenshot).size > 0);
+  }
+  for (const name of Object.keys(perfLimits) as (keyof typeof perfLimits)[]) {
+    checkBudget(name, metrics[name], perfLimits[name]);
+  }
+  await measureLocalWork(run.results, slots, courts);
+}
+
+// Five-court dropdown, 5/5/5/6 accounts. One court rejects every
+// insert despite advertising free slots. All remaining capacity must fill.
+async function closedRun(): Promise<void> {
+  const slots = SLOTS.slice(-4);
+  const accounts = mockAccounts(21).map((a, i) => ({ ...a, slot: slots[(i + 3) % 4] }));
+  const closed = 'แบดมินตัน5';
+  h.mock.plan.courtErrors.add(closed);
+  process.env.PREWARM_LEAD_SEC = '65';
+  process.env.WIPE_HOLD_SEC = '6';
+  const target = Date.now() + 65_000;
+  const { settled, onAccountSettled } = collectSettled();
+  const run = await engine.runPrewarmedBatch(accounts, new Date(target), { onAccountSettled, suppressAlerts: true });
+  const posts = h.mock.requests.filter(q => q.path === '/book_court.php');
+  const first = accounts.map(a => h.mock.postsBy(a.username)[0]);
+  assert.equal(run.prewarm?.page_ready, 21);
+  assert.equal(settled.length, 21);
+  assert.ok(first.every(q => q.at >= target));
+  const timing = accounts.map(a => {
+    const line = h.lines.find(l => l.text.startsWith('[network] ' + a.username + ' '))!;
+    return JSON.parse(line.text.slice(line.text.indexOf('{')));
+  });
+  const starts = timing.map(t => t.started_at_ms);
+  const verified = run.results.filter(r => r.status === 'PASS' && r.verification?.row).length;
+  const finalGets = h.mock.requests.filter(q => q.path === '/reservations.php' && q.at >= target + 6000);
+  const bad = posts.filter(q => new URLSearchParams(q.body).get('court_id') === COURT_IDS[closed]);
+  const metrics = {
+    driftMs: run.drift_ms!, firstPostMs: Math.min(...starts) - target,
+    startSpreadMs: Math.max(...starts) - Math.min(...starts),
+    postP95Ms: timing.map(t => t.total_ms).sort((a,b) => a-b)[19],
+    finalMs: Math.max(...settled.map(s => s.at)) - target - 6000,
+    posts: posts.length, closedPosts: bad.length,
+    reservedChecks: h.mock.requests.filter(q => q.path === '/get_reserved_times.php' && q.at >= target).length,
+    finalGets: finalGets.length, verified,
+  };
+  rawWrite('PERF ' + JSON.stringify(metrics) + '\n');
+  assert.equal(verified, 16);
+  assert.equal(finalGets.length, 21);
+  assert.equal(h.dms.length, 0);
+  assert.equal(first.filter(q => bad.includes(q)).length, 4);
+  assert.equal(new Set(timing.map(t => t.court + '/' + t.slot)).size, 20);
+  assert.ok(timing.every(t => !t.timeout && t.started_at_ms >= target));
+  for (const r of run.results) {
+    const row = h.mock.rowOf(r.username);
+    assert.equal(r.status, row ? 'PASS' : 'FAIL');
+    assert.ok(r.verification?.checked_at && Date.parse(r.verification.checked_at) >= target + 6000);
+    assert.equal(finalGets.filter(q => q.user === r.username).length, 1);
+    if (row) {
+      assert.equal(row.slot, r.slot);
+      assert.notEqual(row.court, closed);
+      assert.equal(r.verification.row?.court, row.court);
+    }
+    assert.ok(fs.statSync(r.screenshot).size > 0);
+  }
+  for (const k of ['driftMs','firstPostMs','startSpreadMs','postP95Ms','finalMs'] as const)
+    checkBudget(k, metrics[k], perfLimits[k]);
+}
+
+if (closedFixture) scenarios.push({ name: 'closed', about: '21 accounts, five courts, one closed', run: closedRun });
+
+if (process.argv[2] === 'perf') {
+  scenarios.push({ name: 'perf', about: '21 prewarmed accounts, wipe, proof and screenshots', run: performanceRun });
+}
+
+if (matrixFixture) {
+  scenarios.push({
+    name: 'matrix', about: 'independent evidence, transient recovery, site outage and wipe reset',
+    run: async () => {
+      const { WipeGuard } = await import('../wipeGuard');
+      const courts = Object.keys(COURT_IDS);
+      const guard = new WipeGuard({ fireAt: Date.now(), courtOrder: courts, members: [] });
+      try {
+        const [good, two,,, five] = courts;
+        for (const label of courts) {
+          guard.noteRetryError(label, 'a', DB_ERROR_ALERT);
+          guard.noteRetryError(label, 'a', DB_ERROR_ALERT);
+          guard.noteRetryError(label, 'b', RACE_LOSS_ALERT);
+          if (label !== five) guard.noteRetryError(label, 'b', DB_ERROR_ALERT);
+          assert.equal(guard.skipRetry(label), false, 'site-wide outage');
+          assert.equal(guard.skipRetry(label), false);
+        }
+        guard.noteAttempt(good, 'success');
+        assert.equal(guard.skipRetry(five), false);
+        assert.equal(guard.skipRetry(five), false, 'one account is insufficient');
+        guard.noteRetryError(five, 'b', DB_ERROR_ALERT);
+        for (const label of [two, five]) {
+          assert.equal(guard.skipRetry(label), false, 'retain one ordinary retry');
+          assert.equal(guard.skipRetry(label), true);
+        }
+        guard.noteAttempt(two, 'success');
+        assert.equal(guard.skipRetry(two), false, 'transient recovery');
+        const rows = [five,good,two].map((court,i) => ({ court, user: 'other'+i, slot: SLOTS[2], no: String(i+1) }));
+        guard['publish']({ issuedAt: 1, receivedAt: 2, rows });
+        assert.equal(guard.skipRetry(five), false, 'outsider booked this court');
+        assert.equal(guard.skipRetry(courts[2]), false);
+        assert.equal(guard.skipRetry(courts[2]), true);
+        guard['publish']({ issuedAt: 3, receivedAt: 4, rows: [] });
+        assert.equal(guard.skipRetry(courts[2]), false, 'discard old retry evidence after wipe');
+        assert.equal(guard.skipRetry(courts[2]), false);
+      } finally { guard.stop('matrix complete'); }
+    },
+  });
+  for (const test of [
+    { name: 'five-open', hidden: 2, errors: [], expected: 20, full: true },
+    { name: 'two-closed', errors: [2], expected: 5 },
+    { name: 'both-closed', errors: [2,5], expected: 4 },
+    { name: 'closed-wipe', errors: [5], wipe: true, expected: 5 },
+    { name: 'five-missing', hidden: 5, errors: [], expected: 5 },
+    { name: 'login-failure', hidden: 2, errors: [5], login: true, expected: 4 },
+  ]) {
+    scenarios.push({ name: test.name, about: 'standard fallback: ' + test.name, run: async () => {
+      const courts = Object.keys(COURT_IDS);
+      const accounts = test.full
+        ? mockAccounts(21).map((a,i) => ({ ...a, slot: SLOTS[2 + (i+3)%4] }))
+        : mockAccounts(6);
+      if (test.hidden) {
+        h.mock.hiddenCourt = courts[test.hidden-1];
+        // A missing option can still be submitted from the previous run's cache.
+        h.mock.plan.courtErrors.add(h.mock.hiddenCourt);
+      }
+      if (test.login) h.mock.rejectLogin = accounts[0].username;
+      for (const n of test.errors) h.mock.plan.courtErrors.add(courts[n-1]);
+      if (test.wipe) h.mock.at(Date.now() + 3500, () => h.mock.wipe());
+      process.env.WIPE_HOLD_SEC = test.full ? '10' : test.wipe ? '7' : '5';
+      const { results } = await engine.runStandard(accounts, { suppressAlerts: true });
+      assert.equal(results.length, accounts.length);
+      assert.equal(results.filter(r => r.status === 'PASS').length, test.expected);
+      if (test.wipe) {
+        assert.ok(h.has(/WIPE detected/));
+        assert.ok(h.mock.rows.every(row => row.at >= h.mock.wipes[0]));
+      }
+      for (const r of results) {
+        const row = h.mock.rowOf(r.username);
+        assert.equal(r.status, row ? 'PASS' : 'FAIL');
+        if (row) {
+          assert.equal(row.slot, r.slot);
+          assert.equal(r.verification?.row?.court, row.court);
+          assert.ok(!h.mock.plan.courtErrors.has(row.court));
+        }
+      }
+      if (test.login) {
+        assert.equal(h.mock.postsBy(accounts[0].username).length, 0);
+        assert.match(results[0].fail_reason ?? '', /login failed/);
+      }
+    }});
+  }
+}
+
 async function main(): Promise<void> {
-  const wanted = process.argv.slice(2);
+  const wanted = matrixFixture
+    ? scenarios.slice(scenarios.findIndex(s => s.name === 'matrix')).map(s => s.name)
+    : process.argv.slice(2);
   const selected = wanted.length ? scenarios.filter((s) => wanted.includes(s.name)) : scenarios;
   if (wanted.length && selected.length !== wanted.length) {
     const known = scenarios.map((s) => s.name).join(', ');

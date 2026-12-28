@@ -30,6 +30,12 @@ export interface AppConfig {
   }>;
 }
 
+// Apply exclusions when selecting a batch, not when editing stored accounts.
+export function isBookableAccount({ slot }: { slot: string }): boolean {
+  const time = slot.trim().replace(/\./g, ':');
+  return time !== '16:30_17:30' && time !== '17:30_18:30';
+}
+
 let cache: AppConfig | null = null;
 
 export function getConfig(): AppConfig {

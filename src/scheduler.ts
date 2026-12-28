@@ -12,7 +12,7 @@
 
 import { runAllAccounts } from './runner';
 import { bookOneAccount, Account } from './bookingFlow';
-import { getConfig, COURTS } from './server/configLoader';
+import { getConfig, COURTS, isBookableAccount } from './server/configLoader';
 import { waitUntilLocalTimestamp } from './localClock';
 
 interface CliOptions {
@@ -79,6 +79,10 @@ async function runSingleAccount(username: string, dryRun: boolean) {
   if (!account) {
     console.error(`❌ Account "${username}" not found in config/accounts.json`);
     process.exit(1);
+  }
+  if (!isBookableAccount(account)) {
+    console.log(`Skipping excluded slot ${account.slot}`);
+    return;
   }
   console.log(`\n=== Single-account debug run ===`);
   console.log(`Account: ${account.username}  Court: ${account.court ?? COURTS[0]}  Slot: ${account.slot}`);

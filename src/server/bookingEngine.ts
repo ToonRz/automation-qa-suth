@@ -117,16 +117,20 @@ const OUTAGE_ALERT_BEFORE_MS = 240_000; // T-4m
 // is still the full court set, so §3.4 coverage is unchanged — only the
 // STARTING POINT differs per account.
 
-/** Position of each account within its same-slot group, in input order
- *  (owner's accounts come first in the flat list, matching the pre-existing
- *  dispatch bias). Pure — safe to call anywhere. */
-export function computeSlotRotations(accounts: Account[]): number[] {
+/** Preserve input order within each slot, assigning accounts that still
+ *  need a fresh login last. Results always use the original account indices. */
+export function computeSlotRotations(accounts: Account[], deferred: ReadonlySet<number> = new Set()): number[] {
   const nextInGroup = new Map<string, number>();
-  return accounts.map((a) => {
-    const k = nextInGroup.get(a.slot) ?? 0;
-    nextInGroup.set(a.slot, k + 1);
-    return k;
-  });
+  const rotations = new Array<number>(accounts.length);
+  for (const late of [false, true]) {
+    accounts.forEach(({ slot }, i) => {
+      if (deferred.has(i) !== late) return;
+      const k = nextInGroup.get(slot) ?? 0;
+      rotations[i] = k;
+      nextInGroup.set(slot, k + 1);
+    });
+  }
+  return rotations;
 }
 
 /** The full priority list rotated to start at index k (mod length). */
@@ -804,11 +808,8 @@ export async function runPrewarmedBatch(
       await sleep(waitMs);
     }
 
-    // De-confliction: each account's rotated court list, fixed once from the
-    // input order and reused by prewarm, retries, and dispatch (indices are
-    // stable throughout).
-    const rotations = computeSlotRotations(accounts);
-    const priorities = rotations.map((k) => rotateCourts(COURTS, k));
+    // Initial rotation for prewarm and its retries.
+    const priorities = computeSlotRotations(accounts).map((k) => rotateCourts(COURTS, k));
 
     // Phase 1: prewarm all accounts in parallel, bounded by the round budget
     // so a stalled site cannot eat the retry window (or noon itself).
@@ -904,8 +905,17 @@ export async function runPrewarmedBatch(
     // Post-reset the assigned court is normally open; if not, the server
     // rejects and the ROTATED retry loop recovers. Click mode never retargets
     // (it would need the option present in the stale dropdown).
+    // Only fetch can retarget a preselected page. Keep the same rotation
+    // for the initial POST, retries and wipe guard, without reordering results.
+    const deferred = new Set<number>();
+    if (submitVia() === 'fetch') {
+      entries.forEach((e, i) => {
+        if (e.status === 'failed' || e.status === 'needs-standard') deferred.add(i);
+      });
+    }
+    const rotations = computeSlotRotations(accounts, deferred);
     const dispatchPlan = entries.map((e, i) => {
-      const priority = priorities[i];
+      const priority = rotateCourts(COURTS, rotations[i]);
       let courtLabel = e.courtLabel;
       let courtValue = e.courtValue;
       const assigned = priority[0];

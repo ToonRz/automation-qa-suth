@@ -14,7 +14,7 @@
 
 import { Browser, chromium } from 'playwright';
 import { bookOneAccount, BookingResult, Account, FlowOptions } from './bookingFlow';
-import { getConfig, COURTS } from './server/configLoader';
+import { getConfig, COURTS, isBookableAccount } from './server/configLoader';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -38,6 +38,7 @@ async function runAccountsInternal(
   list: Account[],
   options: FlowOptions & { reportName?: string } = { courtPriority: COURTS }
 ): Promise<RunSummary> {
+  list = list.filter(isBookableAccount);
   const started_at = new Date().toISOString();
   const start = Date.now();
 
