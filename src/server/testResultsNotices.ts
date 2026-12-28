@@ -12,7 +12,7 @@
 //   - sendTelegramMessage() works from this host (IPv4, timeouts OK)
 //   - formatResultsForUser() renders correctly (per-user DM)
 //   - formatSummaryForOwner() renders correctly (cross-user owner DM)
-//   - structural invariants in bot.ts (signature, byCourt grouping) hold
+//   - only a verified PASS gets a green check, including in /status
 //
 // Run:  npm run bot:test-results
 //
@@ -20,8 +20,8 @@
 
 import * as dotenv from 'dotenv';
 import * as dns from 'dns';
-import * as fs from 'fs';
-import * as path from 'path';
+import assert from 'node:assert/strict';
+import { formatAccountResults, formatResultsForUser, formatSummaryForOwner, toAccountResult } from './resultNotices';
 
 // Force IPv4 for Telegram — same workaround as bot.ts. Without this the
 // outbound fetch may hang for 15s on IPv6 SYN timeout before falling back.
@@ -33,59 +33,7 @@ import { sendTelegramMessage } from './telegramSend';
 
 dotenv.config();
 
-const BOT_TS_PATH = path.resolve(__dirname, 'bot.ts');
-
-/** Mirror of formatResultsForUser() in bot.ts (per-user DM sent after a booking run). */
-function formatResultsForUser(
-  displayName: string,
-  accounts: AccountResult[],
-  mode: 'prewarm' | 'standard',
-  totalMs: number
-): string {
-  const lines: string[] = [];
-  lines.push(`📊 ผลจอง — ${displayName}`);
-  lines.push(`⏱  ${(totalMs / 1000).toFixed(2)}s (${mode === 'prewarm' ? 'prewarm' : 'standard'})`);
-  lines.push('');
-  for (const a of accounts) {
-    const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-    const detail =
-      a.status === 'PASS'
-        ? `${a.court_booked ?? a.court} ${a.slot}`
-        : a.fail_reason ?? a.status;
-    lines.push(`${tag} ${a.username}  ${detail}`);
-  }
-  const pass = accounts.filter((a) => a.status === 'PASS').length;
-  const fail = accounts.filter((a) => a.status === 'FAIL').length;
-  const err = accounts.filter((a) => a.status === 'ERROR').length;
-  lines.push('');
-  lines.push(`PASS: ${pass} | FAIL: ${fail} | ERROR: ${err}`);
-  return lines.join('\n');
-}
-
-/** Mirror of formatSummaryForOwner() in bot.ts (cross-user owner summary DM). */
-function formatSummaryForOwner(allResults: { user: string; accounts: AccountResult[] }[]): string {
-  const lines: string[] = ['📊 สรุปผลรวม 12:00'];
-  lines.push('━━━━━━━━━━━━━━━━━━');
-  let totalPass = 0,
-    totalFail = 0,
-    totalErr = 0;
-  for (const { user, accounts } of allResults) {
-    lines.push(`\n👤 ${user} (${accounts.length} accounts)`);
-    for (const a of accounts) {
-      const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-      const detail = a.status === 'PASS' ? a.court_booked ?? a.court : a.fail_reason ?? a.status;
-      lines.push(`  ${tag} ${a.username}  ${detail}`);
-      if (a.status === 'PASS') totalPass++;
-      else if (a.status === 'FAIL') totalFail++;
-      else if (a.status === 'ERROR') totalErr++;
-    }
-  }
-  lines.push('\n━━━━━━━━━━━━━━━━━━');
-  lines.push(`Total: PASS ${totalPass} | FAIL ${totalFail} | ERROR ${totalErr}`);
-  return lines.join('\n');
-}
-
-/** Build synthetic results that exercise all three status types (PASS/FAIL/DRY-RUN). */
+/** Build synthetic results that exercise confirmed and unconfirmed PASS, FAIL and ERROR. */
 function fakeResults(): AccountResult[] {
   return [
     {
@@ -93,6 +41,7 @@ function fakeResults(): AccountResult[] {
       court: 'แบดมินตัน1',
       slot: '17:30_18:30',
       status: 'PASS',
+      verified: true,
       fail_reason: null,
       court_booked: 'แบดมินตัน1',
       duration_ms: 1234,
@@ -111,6 +60,7 @@ function fakeResults(): AccountResult[] {
       court: 'แบดมินตัน4',
       slot: '19:30_20:30',
       status: 'PASS',
+      verified: false,
       fail_reason: null,
       court_booked: 'แบดมินตัน4',
       duration_ms: 1450,
@@ -158,8 +108,8 @@ async function main(): Promise<void> {
   console.log(`  ✅ length = ${userText.length} chars`);
 
   // --- Notification 2: cross-user owner summary DM (formatSummaryForOwner) ---
-  const allResults: { user: string; accounts: AccountResult[] }[] = [
-    { user: owner.display_name, accounts: userResults },
+  const allResults: { user: string; accounts: AccountResult[]; owner?: boolean }[] = [
+    { user: owner.display_name, accounts: userResults, owner: true },
     {
       user: 'Friend',
       accounts: [
@@ -168,6 +118,7 @@ async function main(): Promise<void> {
           court: 'แบดมินตัน2',
           slot: '16:30_17:30',
           status: 'PASS',
+          verified: true,
           fail_reason: null,
           court_booked: 'แบดมินตัน2',
           duration_ms: 900,
@@ -185,67 +136,57 @@ async function main(): Promise<void> {
   }
   console.log(`  ✅ length = ${summaryText.length} chars`);
 
+  const statusText = formatAccountResults(JSON.parse(JSON.stringify(userResults)));
+  for (const text of [userText, statusText, summaryText]) {
+    assert.match(text, /<code>670910088<\/code>/);
+    assert.match(text, /🟡.*ยังไม่ยืนยัน.*670910478/s);
+    assert.ok(!text.includes('สนาม 4'), 'unverified PASS must not claim a court');
+    assert.match(text, /จองไม่สำเร็จ(?: ·)? 1/);
+    assert.match(text, /เกิดข้อผิดพลาด(?: ·)? 1/);
+  }
+  assert.ok(userText.includes('ยืนยันแล้ว 1/4'));
+  assert.ok(summaryText.includes('ยืนยันแล้ว 2/5'));
+  assert.ok(summaryText.includes('40%'));
+  assert.ok(formatSummaryForOwner([{ user: 'A&B', accounts: [userResults[0]] }]).includes('A&amp;B'));
+  assert.ok(formatResultsForUser('name', [userResults[0]], 'standard', 11000).includes('จองสนามสำเร็จ'));
+  assert.ok(formatAccountResults([{ ...userResults[1], fail_reason: '<err>&' }]).includes('&lt;err&gt;&amp;'));
+  const allVerified = formatSummaryForOwner([{ user: 'Owner', owner: true, accounts: [userResults[0]] }]);
+  assert.match(allVerified, /100%/);
+  assert.ok(!allVerified.includes(userResults[0].username), 'compact summary for a fully verified batch');
+  const dry = { ...userResults[0], status: 'DRY-RUN' as const };
+  assert.match(formatResultsForUser('name', [dry], 'standard', 0), /◉ .*สนาม 1/);
+  assert.doesNotMatch(formatSummaryForOwner([{ user: 'name', accounts: [dry] }]), /✅|100%/);
+  const pass = {
+    ...userResults[0], status: 'PASS' as const, triggered_at: '2026-12-27T05:00:00Z',
+    court_attempted: userResults[0].court, screenshot: '', attempts: [],
+  };
+  const verification = {
+    checked_at: '2026-12-27T05:00:10Z', wipe_detected_at: null,
+    first_wave_status: 'FAIL' as const, hold_submits: 1,
+    row: { court: pass.court, slot: pass.slot, no: '1' },
+  };
+  assert.equal(toAccountResult({ ...pass, verification }).verified, true);
+  assert.equal(toAccountResult({ ...pass, verification: { ...verification, row: null } }).verified, false);
+  assert.equal(toAccountResult({ ...pass, verification: { ...verification, checked_at: null } }).verified, false);
+  assert.equal(toAccountResult(pass).verified, false);
+  assert.ok(formatAccountResults([{ ...userResults[0], verified: undefined }]).includes('🟡'));
+
   // --- Send both to Telegram (each as a separate DM, labeled for the test) ---
   try {
     await sendTelegramMessage(
       owner.chat_id,
-      '[TEST] per-user results DM\n' + userText
+      '🧪 <b>ทดสอบผลการจอง</b>\n\n' + userText, { parseMode: 'HTML' }
     );
     console.log('✅ Per-user results DM delivered');
     await sendTelegramMessage(
       owner.chat_id,
-      '[TEST] owner summary DM\n' + summaryText
+      '🧪 <b>ทดสอบสรุปผลรวม</b>\n\n' + summaryText, { parseMode: 'HTML' }
     );
     console.log('✅ Owner summary DM delivered');
   } catch (err) {
     console.error(`❌ Send failed: ${err}`);
     process.exit(1);
   }
-
-  // --- Source-level assertions ---
-  // Read bot.ts and verify that the production formatters retain the expected
-  // signatures and have not been refactored away — keeps the mirrors honest.
-  console.log('\n--- source-level assertions ---');
-  const botSrc = fs.readFileSync(BOT_TS_PATH, 'utf-8');
-
-  // (a) formatResultsForUser signature: 4 params, returns string
-  const hasResultsSig = /function formatResultsForUser\s*\(\s*displayName:\s*string\s*,\s*accounts:\s*AccountResult\[\][\s\S]*?totalMs:\s*number\s*\)\s*:\s*string/.test(
-    botSrc
-  );
-  console.log(
-    `  ${hasResultsSig ? '✅' : '❌'} formatResultsForUser(displayName, accounts, mode, totalMs): string present`
-  );
-
-  // (b) formatSummaryForOwner signature
-  const hasSummarySig = /function formatSummaryForOwner\s*\(\s*allResults:\s*\{[^}]*user:\s*string[^}]*accounts:\s*AccountResult\[\][^}]*\}\[\][\s\S]*?\)\s*:\s*string/.test(
-    botSrc
-  );
-  console.log(
-    `  ${hasSummarySig ? '✅' : '❌'} formatSummaryForOwner(allResults: ...): string present`
-  );
-
-  // (c) call-site for per-user results — must wrap in try/catch so failure
-  // does not abort the loop
-  const userDmCall = /await sendTelegramMessage\(\s*task\.user\.chat_id\s*,\s*formatResultsForUser\(/.test(
-    botSrc
-  );
-  console.log(
-    `  ${userDmCall ? '✅' : '❌'} per-user results DM called via sendTelegramMessage`
-  );
-
-  // (d) call-site for owner summary
-  const summaryDmCall = /await sendTelegramMessage\(\s*owner\.chat_id\s*,\s*formatSummaryForOwner\(/.test(
-    botSrc
-  );
-  console.log(
-    `  ${summaryDmCall ? '✅' : '❌'} owner summary DM called via sendTelegramMessage`
-  );
-
-  if (!hasResultsSig || !hasSummarySig || !userDmCall || !summaryDmCall) {
-    console.error('❌ Source-level assertions failed');
-    process.exit(1);
-  }
-  console.log('✅ All source-level assertions passed');
 }
 
 main().catch((err) => {

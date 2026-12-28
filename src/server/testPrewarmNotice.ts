@@ -23,6 +23,7 @@ import * as path from 'path';
 // outbound fetch may hang for 15s on IPv6 SYN timeout before falling back.
 dns.setDefaultResultOrder('ipv4first');
 
+import { prewarm, code } from './telegramFormat';
 import { getOwner } from './userStore';
 import { sendTelegramMessage } from './telegramSend';
 
@@ -48,33 +49,33 @@ async function main(): Promise<void> {
       `accounts=${owner.accounts.length}`
   );
 
-  // Build the message locally with the same logic the helper uses, then send.
-  // Keeping this in sync with sendPrewarmNoticesForBooking() in bot.ts is verified
-  // by source-level assertions in Phase 2 — if the production helper diverges,
-  // those assertions fail.
-  //
-  // Simulate cron-fire time as 5 minutes before fireTime so the live message
-  // we send to Munior matches what production will emit at 11:55 tomorrow —
-  // otherwise an out-of-window test run would show a wildly wrong lead time.
+  const fixture = [
+    { username: 'B&', slot: '19:30_20:30' },
+    { username: 'A<', slot: '19:30_20:30' },
+  ];
+  const start = new Date(2026, 0, 1, 11, 53);
+  const preview = prewarm('A&B', fixture, new Date(start.getTime() + 7 * 60_000), start);
+  if (!preview.includes('อีก 7 นาที') || !preview.includes('A&amp;B') ||
+      !preview.includes('├ <code>A&lt;</code>\n└ <code>B&amp;</code>') || fixture[0].username !== 'B&') {
+    throw new Error('Expected escaped, sorted display without changing booking order');
+  }
+
+  // Use the production formatter with a simulated five-minute lead.
   const fireTime = nextNoonLocal();
   const cronFireAt = new Date(fireTime.getTime() - 5 * 60_000);
-  const text = buildPrewarmText(owner, fireTime, cronFireAt);
+  const text = prewarm(owner.display_name, owner.accounts, fireTime, cronFireAt);
 
   console.log('--- message to send ---');
   console.log(text);
   console.log('-----------------------');
 
-  // Sanity bounds: header + footer ≈ 200 chars, each account line ≈ 40 chars.
-  // For Munior's 9 accounts expect ~540 chars total.
-  const len = text.length;
-  if (len < 400 || len > 800) {
-    console.error(`❌ Message length ${len} outside expected [400, 800] range`);
-    process.exit(1);
+  if (!text.includes('อีก 5 นาที') || !text.includes(fireTime.toTimeString().slice(0, 5)) ||
+      !owner.accounts.every(a => text.includes(code(a.username)))) {
+    throw new Error('Missing prewarm time, lead or account');
   }
-  console.log(`  ✅ message length = ${len} chars (expected 400-800)`);
 
   try {
-    await sendTelegramMessage(owner.chat_id, text);
+    await sendTelegramMessage(owner.chat_id, '🧪 <b>ข้อความทดสอบ</b>\n\n' + text, { parseMode: 'HTML' });
     console.log('✅ Pre-warm notice delivered');
   } catch (err) {
     console.error(`❌ Send failed: ${err}`);
@@ -147,12 +148,13 @@ async function main(): Promise<void> {
   );
 
   // (e) New message body — account-breakdown grouping is present.
-  const hasBreakdownHeader = /แผนจอง/.test(funcBody);
+  const hasBreakdownHeader = text.includes('แผนการจองวันนี้');
   // After the slot-first / court-priority-second refactor the display groups
   // by slot (per-account court is vestigial).
-  const hasBySlot = /\bbySlot\b/.test(funcBody);
+  const hasBySlot = funcBody.includes('ui.prewarm(') &&
+    (text.match(/🕒/g) ?? []).length === new Set(owner.accounts.map(a => a.slot)).size;
   console.log(
-    `  ${hasBreakdownHeader ? '✅' : '❌'} new: account-breakdown header "แผนจอง" present`
+    `  ${hasBreakdownHeader ? '✅' : '❌'} new: account-breakdown header "แผนการจองวันนี้" present`
   );
   console.log(
     `  ${hasBySlot ? '✅' : '❌'} new: bySlot grouping present (slot-first refactor)`
@@ -208,52 +210,6 @@ function nextNoonLocal(): Date {
     );
   }
   return target;
-}
-
-/** Mirror of sendPrewarmNoticesForBooking's message-building logic, factored out
- *  for direct test invocation. Kept in sync by source-level assertions above.
- *
- *  NOTE: pre-refactor this grouped by per-account `court`. After the priority
- *  refactor (court is config-driven, per-account court is deprecated), we group
- *  by `slot` instead — the slot is the per-account invariant the bot honors at
- *  noon, and the priority list applies uniformly to every account. */
-function buildPrewarmText(
-  owner: { display_name: string; accounts: Array<{ username: string; slot: string }> },
-  fireTime: Date,
-  cronFireAt: Date
-): string {
-  const bySlot = new Map<string, typeof owner.accounts>();
-  for (const acc of owner.accounts) {
-    const list = bySlot.get(acc.slot) ?? [];
-    list.push(acc);
-    bySlot.set(acc.slot, list);
-  }
-  for (const list of bySlot.values()) {
-    list.sort((a, b) => a.username.localeCompare(b.username));
-  }
-
-  const fmtTime = (d: Date): string => d.toTimeString().slice(0, 8);
-  const fmtSlot = (s: string): string => s.replace('_', '-');
-  const leadMin = Math.round((fireTime.getTime() - cronFireAt.getTime()) / 60_000);
-
-  const lines: string[] = [];
-  lines.push(`⏰ ตื่นแล้ว! Pre-warm เริ่ม ${fmtTime(cronFireAt)}`);
-  lines.push(`━━━━━━━━━━━━━━━━━━`);
-  lines.push('');
-  lines.push(`📅 จะจองตอน ${fmtTime(fireTime)} น.`);
-  lines.push(`👤 ${owner.display_name} · ${owner.accounts.length} accounts`);
-  lines.push(`⏳ เหลืออีก ${leadMin} นาที`);
-  lines.push('');
-  lines.push(`🎯 แผนจอง:`);
-  for (const [slot, accounts] of bySlot) {
-    lines.push(`   🕒 ${fmtSlot(slot)} (${accounts.length} คิว)`);
-    for (const acc of accounts) {
-      lines.push(`      • ${acc.username}`);
-    }
-  }
-  lines.push('');
-  lines.push(`━━━━━━━━━━━━━━━━━━`);
-  return lines.join('\n');
 }
 
 /** Extract a top-level function body by brace counting, starting from the

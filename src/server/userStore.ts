@@ -29,6 +29,8 @@ export interface AccountResult {
   court: string;
   slot: string;
   status: 'PASS' | 'FAIL' | 'ERROR' | 'DRY-RUN';
+  /** Final reservations row confirmed. Absent for old results and non-PASS statuses. */
+  verified?: boolean;
   fail_reason: string | null;
   court_booked: string | null;
   duration_ms: number;

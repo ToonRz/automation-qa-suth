@@ -17,107 +17,15 @@ import * as path from 'path';
 // Force IPv4 for Telegram — same workaround as bot.ts.
 dns.setDefaultResultOrder('ipv4first');
 
+import { divider, prewarm } from './telegramFormat';
 import { getOwner } from './userStore';
 import type { AccountResult } from './userStore';
+import { formatResultsForUser, formatSummaryForOwner } from './resultNotices';
 import { sendTelegramMessage } from './telegramSend';
 
 dotenv.config();
 
-// ---- mirror of formatResultsForUser() and formatSummaryForOwner() in bot.ts ----
-// Kept in sync by source-level assertions in testResultsNotices.ts.
-
-function formatResultsForUser(
-  displayName: string,
-  accounts: AccountResult[],
-  mode: 'prewarm' | 'standard',
-  totalMs: number
-): string {
-  const lines: string[] = [];
-  lines.push(`📊 ผลจอง — ${displayName}`);
-  lines.push(`⏱  ${(totalMs / 1000).toFixed(2)}s (${mode === 'prewarm' ? 'prewarm' : 'standard'})`);
-  lines.push('');
-  for (const a of accounts) {
-    const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-    const detail =
-      a.status === 'PASS'
-        ? `${a.court_booked ?? a.court} ${a.slot}`
-        : a.fail_reason ?? a.status;
-    lines.push(`${tag} ${a.username}  ${detail}`);
-  }
-  const pass = accounts.filter((a) => a.status === 'PASS').length;
-  const fail = accounts.filter((a) => a.status === 'FAIL').length;
-  const err = accounts.filter((a) => a.status === 'ERROR').length;
-  lines.push('');
-  lines.push(`PASS: ${pass} | FAIL: ${fail} | ERROR: ${err}`);
-  return lines.join('\n');
-}
-
-function formatSummaryForOwner(allResults: { user: string; accounts: AccountResult[] }[]): string {
-  const lines: string[] = ['📊 สรุปผลรวม 12:00'];
-  lines.push('━━━━━━━━━━━━━━━━━━');
-  let totalPass = 0,
-    totalFail = 0,
-    totalErr = 0;
-  for (const { user, accounts } of allResults) {
-    lines.push(`\n👤 ${user} (${accounts.length} accounts)`);
-    for (const a of accounts) {
-      const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-      const detail = a.status === 'PASS' ? a.court_booked ?? a.court : a.fail_reason ?? a.status;
-      lines.push(`  ${tag} ${a.username}  ${detail}`);
-      if (a.status === 'PASS') totalPass++;
-      else if (a.status === 'FAIL') totalFail++;
-      else if (a.status === 'ERROR') totalErr++;
-    }
-  }
-  lines.push('\n━━━━━━━━━━━━━━━━━━');
-  lines.push(`Total: PASS ${totalPass} | FAIL ${totalFail} | ERROR ${totalErr}`);
-  return lines.join('\n');
-}
-
-// ---- mirror of sendPrewarmNoticesForBooking() message body (owner users only) ----
-// After the slot-first / court-priority-second refactor, per-account `court`
-// is vestigial — the helper groups by slot to reflect the actual invariant.
-
-function buildPrewarmText(
-  ownerDisplayName: string,
-  ownerAccounts: Array<{ username: string; slot: string }>,
-  fireTime: Date,
-  cronFireAt: Date
-): string {
-  const bySlot = new Map<string, typeof ownerAccounts>();
-  for (const acc of ownerAccounts) {
-    const list = bySlot.get(acc.slot) ?? [];
-    list.push(acc);
-    bySlot.set(acc.slot, list);
-  }
-  for (const list of bySlot.values()) {
-    list.sort((a, b) => a.username.localeCompare(b.username));
-  }
-
-  const fmtTime = (d: Date): string => d.toTimeString().slice(0, 8);
-  const fmtSlot = (s: string): string => s.replace('_', '-');
-  const leadMin = Math.round((fireTime.getTime() - cronFireAt.getTime()) / 60_000);
-
-  const lines: string[] = [];
-  lines.push(`⏰ ตื่นแล้ว! Pre-warm เริ่ม ${fmtTime(cronFireAt)}`);
-  lines.push(`━━━━━━━━━━━━━━━━━━`);
-  lines.push('');
-  lines.push(`📅 จะจองตอน ${fmtTime(fireTime)} น.`);
-  lines.push(`👤 ${ownerDisplayName} · ${ownerAccounts.length} accounts`);
-  lines.push(`⏳ เหลืออีก ${leadMin} นาที`);
-  lines.push('');
-  lines.push(`🎯 แผนจอง:`);
-  for (const [slot, accounts] of bySlot) {
-    lines.push(`   🕒 ${fmtSlot(slot)} (${accounts.length} คิว)`);
-    for (const acc of accounts) {
-      lines.push(`      • ${acc.username}`);
-    }
-  }
-  lines.push('');
-  lines.push(`━━━━━━━━━━━━━━━━━━`);
-  lines.push(`🛠  [Login → เลือก court (priority) → เลือก slot → ยืนยัน]`);
-  return lines.join('\n');
-}
+const preview = (label: string) => `🧪 <b>โหมดทดสอบ · DRY RUN</b>\n\nตัวอย่าง${label}\nไม่มีการจองสนามจริง` + divider;
 
 // Find the most recent run-*.json in reports/ — that's the dry-run output.
 function newestReportPath(): string {
@@ -175,7 +83,8 @@ async function main(): Promise<void> {
     options: { dryRun: boolean };
     accounts: Array<{
       username: string;
-      court: string;
+      court?: string;
+      court_attempted?: string;
       slot: string;
       status: 'PASS' | 'FAIL' | 'ERROR' | 'DRY-RUN';
       fail_reason: string | null;
@@ -191,7 +100,7 @@ async function main(): Promise<void> {
   // 2. Build prewarm notice (owner's plan for the noon run).
   const fireTime = nextNoonLocal();
   const cronFireAt = new Date(fireTime.getTime() - 5 * 60_000);
-  const prewarmText = buildPrewarmText(
+  const prewarmText = prewarm(
     owner.display_name,
     owner.accounts.map((a) => ({ username: a.username, slot: a.slot })),
     fireTime,
@@ -201,7 +110,7 @@ async function main(): Promise<void> {
   // 3. Build per-user results DM using ACTUAL dry-run account outcomes.
   const accountResults: AccountResult[] = report.accounts.map((a) => ({
     username: a.username,
-    court: a.court,
+    court: a.court_attempted ?? a.court ?? '',
     slot: a.slot,
     status: a.status,
     fail_reason: a.fail_reason,
@@ -212,7 +121,7 @@ async function main(): Promise<void> {
 
   // 4. Build owner summary DM (cross-user, but we only have owner in dry-run).
   const summaryText = formatSummaryForOwner([
-    { user: owner.display_name, accounts: accountResults },
+    { user: owner.display_name, accounts: accountResults, owner: true },
   ]);
 
   console.log('\n--- prewarm notice ---');
@@ -229,7 +138,7 @@ async function main(): Promise<void> {
 
   // 5. Send all 3 to the owner.
   try {
-    await sendTelegramMessage(owner.chat_id, '[DRY-RUN sample] prewarm notice\n\n' + prewarmText);
+    await sendTelegramMessage(owner.chat_id, preview('แจ้งเตือนก่อนจอง') + prewarmText, { parseMode: 'HTML' });
     console.log('✅ Prewarm notice delivered');
   } catch (err) {
     console.error(`❌ prewarm send failed: ${err}`);
@@ -237,7 +146,7 @@ async function main(): Promise<void> {
   }
 
   try {
-    await sendTelegramMessage(owner.chat_id, '[DRY-RUN sample] per-user results DM\n\n' + userText);
+    await sendTelegramMessage(owner.chat_id, preview('ผลการจอง') + userText, { parseMode: 'HTML' });
     console.log('✅ Per-user results DM delivered');
   } catch (err) {
     console.error(`❌ results send failed: ${err}`);
@@ -245,7 +154,7 @@ async function main(): Promise<void> {
   }
 
   try {
-    await sendTelegramMessage(owner.chat_id, '[DRY-RUN sample] owner summary DM\n\n' + summaryText);
+    await sendTelegramMessage(owner.chat_id, preview('สรุปผลรวม') + summaryText, { parseMode: 'HTML' });
     console.log('✅ Owner summary DM delivered');
   } catch (err) {
     console.error(`❌ summary send failed: ${err}`);

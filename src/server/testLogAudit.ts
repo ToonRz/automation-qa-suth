@@ -595,7 +595,7 @@ function collectSettled(): {
   };
 }
 
-const OUTAGE_DM = /Prewarm ล้มทั้งหมด/;
+const OUTAGE_DM = /เตรียมจองไม่สำเร็จ/;
 
 /** The per-account fields requirements §7 demands in the report. */
 const S7_FIELDS = [
@@ -1064,10 +1064,7 @@ const scenarios: Scenario[] = [
       assert.equal(await check('12:30', false), false, 'no user with cron on → no alert');
       assert.equal(await check('12:31'), true, 'alert after 12:05');
       assert.equal(sent.length, 1);
-      assert.equal(
-        sent[0],
-        '⚠️ พลาดรอบ 12:00 วันนี้ — bot ไม่ได้ยิง (เครื่องหลับ/ปิดอยู่ช่วง 11:55–12:00?) ตื่นมาเวลา 12:31'
-      );
+      assert.match(sent[0], /พลาดรอบจองวันนี้.*12:00.*12:31.*ไม่จองย้อนหลัง/s);
       assert.ok(h.has(/\[watchdog\] missed noon run/));
       restart();
       assert.equal(await check('12:32'), false, 'restart → no second alert today');

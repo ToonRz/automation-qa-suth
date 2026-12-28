@@ -46,6 +46,7 @@ import { waitUntilLocalTimestamp } from '../localClock';
 import { WipeGuard, fetchReservationSnapshot, wipeGuardEnabled } from '../wipeGuard';
 import { COURTS } from './configLoader';
 import { bangkokDate, formatResultLine, screenshotsBaseDir } from './runReport';
+import { bySlot, code } from './telegramFormat';
 import { sendTelegramMessage } from './telegramSend';
 import { getOwner } from './userStore';
 import * as path from 'path';
@@ -574,11 +575,9 @@ async function sendPrewarmHeadsUp(stuck: { username: string; slot: string }[]): 
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!owner || !token) return;
   const text =
-    `⚠️ Prewarm heads-up (ข้อมูลก่อน reset เที่ยง)\n\n` +
-    `slot ของ ${stuck.length} account เต็มทุกสนามตามข้อมูลเมื่อวาน:\n` +
-    stuck.map((s) => `  - ${s.username} (slot=${s.slot})`).join('\n') +
-    `\n\nข้อมูลชุดนี้จะถูกล้างตอน 12:00 — bot จะยิงตามปกติทุก account ` +
-    `(วันนี้น่าจะแข่งสูง)`;
+    `🟡 <b>แจ้งเตือนก่อนเปิดจอง</b>\n\nพบ <b>${stuck.length} บัญชี</b> ที่ช่วงเวลาเต็มทุกสนามก่อนรีเซ็ต\n\n` +
+    bySlot(stuck, a => code(a.username)) +
+    '\n\nℹ️ ข้อมูลรอบก่อนจะถูกรีเซ็ตเวลา 12:00 น.\n<b>ระบบจะจองทุกบัญชีตามปกติ</b>';
 
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 15_000);
@@ -586,7 +585,7 @@ async function sendPrewarmHeadsUp(stuck: { username: string; slot: string }[]): 
     const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: owner.chat_id, text }),
+      body: JSON.stringify({ chat_id: owner.chat_id, text, parse_mode: 'HTML' }),
       signal: ctrl.signal,
     });
     if (!res.ok) console.warn(`[bookingEngine] heads-up DM ${res.status}`);
@@ -617,13 +616,12 @@ async function sendPrewarmOutageAlert(
     d.toLocaleTimeString('en-GB', { hour12: false, timeZone: 'Asia/Bangkok' });
 
   const text =
-    `🚨 Prewarm ล้มทั้งหมด (${n}/${n} account)\n\n` +
-    `เข้าเว็บไม่ได้เลยสักบัญชี — เป็นปัญหาเน็ต/เว็บล่ม ไม่ใช่ปัญหารายบัญชี\n` +
-    `error: ${sample}\n\n` +
-    `bot จะ retry ทุก ${RETRY_INTERVAL_MS / 1000} วิ จนถึง ${hhmm(retryUntil)} น.\n` +
-    `ถ้าไม่ฟื้นทัน dispatch จะถูก skip อัตโนมัติ (drift guard ${DRIFT_SKIP_MS / 1000} วิ)`;
+    `🚨 <b>เตรียมจองไม่สำเร็จ</b>\n\n🔴 เตรียมบัญชีไม่ได้ <b>${n}/${n} บัญชี</b>\n` +
+    `เครือข่ายหรือเว็บไซต์อาจขัดข้อง\n\n<b>รายละเอียด</b>\n${code(sample)}\n\n` +
+    `🔄 ลองใหม่ทุก ${RETRY_INTERVAL_MS / 1000} วินาที\n⏳ จนถึงเวลา ${hhmm(retryUntil)} น.\n\n` +
+    `หากเริ่มจองช้ากว่ากำหนดเกิน ${DRIFT_SKIP_MS / 1000} วินาที ระบบจะข้ามรอบ`;
 
-  await sendTelegramMessage(owner.chat_id, text);
+  await sendTelegramMessage(owner.chat_id, text, { parseMode: 'HTML' });
 }
 
 /** Detached teardown with per-step timing. Never awaited by callers.

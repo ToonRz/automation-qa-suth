@@ -115,7 +115,9 @@ export async function checkMissedNoon(opts: {
 
   console.warn(`[watchdog] missed noon run (${date}, noticed at ${hhmm})`);
   await opts.send(
-    `⚠️ พลาดรอบ 12:00 วันนี้ — bot ไม่ได้ยิง (เครื่องหลับ/ปิดอยู่ช่วง 11:55–12:00?) ตื่นมาเวลา ${hhmm}`
+    `🚨 <b>พลาดรอบจองวันนี้</b>\n\n🕛 กำหนดจอง 12:00 น.\n🔍 ตรวจพบเมื่อ ${hhmm} น.\n\n` +
+    'ไม่พบการเริ่มจองวันนี้ เครื่องอาจปิดหรือพักอยู่ช่วง 11:55–12:00 น.\n\n' +
+    '⛔ ระบบจะไม่จองย้อนหลัง กรุณาตรวจสอบเครื่องที่รันบอต'
   );
   updateRunState({ missed_alert_date: date });
   return true;

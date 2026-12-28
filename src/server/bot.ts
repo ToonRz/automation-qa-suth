@@ -53,7 +53,9 @@ import { createRunReporter, formatResultLine } from './runReport';
 import { checkMissedNoon, recordCronFired, recordDispatch } from './runState';
 import { openAppendLog } from './botLog';
 import { waitUntilLocalTimestamp } from '../localClock';
+import * as ui from './telegramFormat';
 import { sendTelegramMessage } from './telegramSend';
+import { formatAccountResults, formatResultsForUser, formatSummaryForOwner, toAccountResult } from './resultNotices';
 
 dotenv.config();
 
@@ -98,9 +100,9 @@ function alertOwnerAboutReplyFail(tag: string, err: unknown): void {
     return;
   }
   if (!owner) return;
-  const text = `⚠️ bot reply failed (${tag})\n${String(err)}\n${new Date().toISOString()}`;
+  const text = `⚠️ <b>ส่งข้อความตอบกลับไม่สำเร็จ</b>\n\n${ui.code(tag)}\n${ui.code(err)}\n${new Date().toISOString()}`;
   bot.telegram
-    .sendMessage(owner.chat_id, text)
+    .sendMessage(owner.chat_id, text, ui.html)
     .then(() => {
       lastReplyFailAlertAt = Date.now();
     })
@@ -134,60 +136,6 @@ function formatDuration(ms: number): string {
   return `${s} วิ`;
 }
 
-function formatAccountList(user: ReturnType<typeof getUserByChatId>): string {
-  if (!user) return '';
-  return user.accounts
-    .map((a, i) => `  ${i + 1}. ${a.username} → ${a.court} ${a.slot}`)
-    .join('\n');
-}
-
-function formatResultsForUser(
-  displayName: string,
-  accounts: AccountResult[],
-  mode: 'prewarm' | 'standard',
-  totalMs: number
-): string {
-  const lines: string[] = [];
-  lines.push(`📊 ผลจอง — ${displayName}`);
-  lines.push(`⏱  ${(totalMs / 1000).toFixed(2)}s (${mode === 'prewarm' ? 'prewarm' : 'standard'})`);
-  lines.push('');
-  for (const a of accounts) {
-    const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-    const detail =
-      a.status === 'PASS'
-        ? `${a.court_booked ?? a.court} ${a.slot}`
-        : a.fail_reason ?? a.status;
-    lines.push(`${tag} ${a.username}  ${detail}`);
-  }
-  const pass = accounts.filter((a) => a.status === 'PASS').length;
-  const fail = accounts.filter((a) => a.status === 'FAIL').length;
-  const err = accounts.filter((a) => a.status === 'ERROR').length;
-  lines.push('');
-  lines.push(`PASS: ${pass} | FAIL: ${fail} | ERROR: ${err}`);
-  return lines.join('\n');
-}
-
-function formatSummaryForOwner(allResults: { user: string; accounts: AccountResult[] }[]): string {
-  const lines: string[] = ['📊 สรุปผลรวม 12:00'];
-  lines.push('━━━━━━━━━━━━━━━━━━');
-  let totalPass = 0,
-    totalFail = 0,
-    totalErr = 0;
-  for (const { user, accounts } of allResults) {
-    lines.push(`\n👤 ${user} (${accounts.length} accounts)`);
-    for (const a of accounts) {
-      const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-      const detail = a.status === 'PASS' ? a.court_booked ?? a.court : a.fail_reason ?? a.status;
-      lines.push(`  ${tag} ${a.username}  ${detail}`);
-      if (a.status === 'PASS') totalPass++;
-      else if (a.status === 'FAIL') totalFail++;
-      else if (a.status === 'ERROR') totalErr++;
-    }
-  }
-  lines.push('\n━━━━━━━━━━━━━━━━━━');
-  lines.push(`Total: PASS ${totalPass} | FAIL ${totalFail} | ERROR ${totalErr}`);
-  return lines.join('\n');
-}
 
 // ---- /add wizard (multi-step account registration) ----
 
@@ -275,7 +223,7 @@ async function handleAddWizardStep(
 
   async function reply(text: string): Promise<void> {
     try {
-      const m = await ctx.reply(text);
+      const m = await ctx.reply(text, ui.html);
       console.log(`[wizard] → reply ok msg_id=${m.message_id} (${text.length} chars)`);
     } catch (err) {
       console.error(`[wizard] → reply FAILED: ${err}`);
@@ -289,7 +237,7 @@ async function handleAddWizardStep(
   // /cancel works at every step.
   if (cancelRe.test(text)) {
     addWizards.delete(chatId);
-    await reply('❌ ยกเลิกการเพิ่ม account แล้ว');
+    await reply('↩️ <b>ยกเลิกการเพิ่มบัญชีแล้ว</b>\n\nยังไม่มีการบันทึกข้อมูล\n/add — เริ่มใหม่');
     return;
   }
 
@@ -297,27 +245,22 @@ async function handleAddWizardStep(
     case 'username': {
       const username = text.trim();
       if (!username) {
-        await reply('⚠️ username ว่าง กรุณาส่ง username อีกครั้ง\nส่ง /cancel เพื่อยกเลิก');
+        await reply('⚠️ กรุณาส่งชื่อผู้ใช้' + ui.cancel);
         return;
       }
       if (user.accounts.some((a) => a.username === username)) {
-        await reply(`⚠️ คุณมี account "${username}" อยู่แล้ว กรุณาส่ง username อื่น\nส่ง /cancel เพื่อยกเลิก`);
+        await reply(`⚠️ คุณเพิ่มบัญชี ${ui.code(username)} ไว้แล้ว กรุณาส่งบัญชีอื่น` + ui.cancel);
         return;
       }
       wiz.username = username;
       wiz.step = 'password';
-      await reply(
-        `✓ username: ${username}\n\n` +
-          'ขั้นที่ 2/5: ส่ง password\n' +
-          `⚠️ ข้อความ password จะถูกลบอัตโนมัติภายใน ${PASSWORD_DELETE_MS / 1000} วินาที\n` +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.add(2) + `👤 ${ui.code(username)}\n\n<b>รหัสผ่าน</b>\nกรุณาส่งรหัสผ่านของบัญชีนี้\n\n🔒 บอตจะพยายามลบข้อความรหัสผ่านภายใน ${PASSWORD_DELETE_MS / 1000} วินาที` + ui.cancel);
       return;
     }
 
     case 'password': {
       if (!text) {
-        await reply('⚠️ password ว่าง กรุณาส่ง password อีกครั้ง\nส่ง /cancel เพื่อยกเลิก');
+        await reply('⚠️ กรุณาส่งรหัสผ่านอีกครั้ง' + ui.cancel);
         return;
       }
       wiz.password = text;
@@ -333,13 +276,7 @@ async function handleAddWizardStep(
         }, PASSWORD_DELETE_MS);
       }
       wiz.step = 'court';
-      const courtList = COURTS_AVAILABLE.map((c, i) => `  ${i + 1}. ${c}`).join('\n');
-      await reply(
-        '✓ password: ********\n\n' +
-          'ขั้นที่ 3/5: เลือกสนาม (ส่งหมายเลขหรือชื่อสนาม):\n' +
-          courtList +
-          '\n\nส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.add(3) + '🏸 <b>เลือกสนาม</b>\n\n' + ui.choices(COURTS_AVAILABLE));
       return;
     }
 
@@ -352,23 +289,12 @@ async function handleAddWizardStep(
       } else if (COURTS_AVAILABLE.includes(input)) {
         court = input;
       } else {
-        await reply(
-          `⚠️ ไม่รู้จักสนาม "${input}"\n\n` +
-            `ส่งหมายเลข (1-${COURTS_AVAILABLE.length}) หรือชื่อสนาม:\n` +
-            COURTS_AVAILABLE.map((c, i) => `  ${i + 1}. ${c}`).join('\n') +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply('⚠️ ไม่พบสนามที่เลือก\n\n' + ui.choices(COURTS_AVAILABLE));
         return;
       }
       wiz.court = court;
       wiz.step = 'slot';
-      const slotList = SLOTS_AVAILABLE.map((s, i) => `  ${i + 1}. ${s}`).join('\n');
-      await reply(
-        `✓ court: ${court}\n\n` +
-          'ขั้นที่ 4/5: เลือก slot (ส่งหมายเลขหรือชื่อ slot):\n' +
-          slotList +
-          '\n\nส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.add(4) + '🕒 <b>เลือกช่วงเวลา</b>\n\n' + ui.choices(SLOTS_AVAILABLE));
       return;
     }
 
@@ -381,25 +307,12 @@ async function handleAddWizardStep(
       } else if (SLOTS_AVAILABLE.includes(input)) {
         slot = input;
       } else {
-        await reply(
-          `⚠️ ไม่รู้จัก slot "${input}"\n\n` +
-            `ส่งหมายเลข (1-${SLOTS_AVAILABLE.length}) หรือชื่อ slot:\n` +
-            SLOTS_AVAILABLE.map((s, i) => `  ${i + 1}. ${s}`).join('\n') +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply('⚠️ ไม่พบช่วงเวลาที่เลือก\n\n' + ui.choices(SLOTS_AVAILABLE));
         return;
       }
       wiz.slot = slot;
       wiz.step = 'confirm';
-      await reply(
-        '📋 สรุป account ใหม่:\n\n' +
-          `username: ${wiz.username}\n` +
-          `password: ********\n` +
-          `court: ${wiz.court}\n` +
-          `slot: ${wiz.slot}\n\n` +
-          'ขั้นที่ 5/5: ยืนยันเพิ่ม? (ส่ง y/yes/ใช่ เพื่อยืนยัน, อย่างอื่นถือว่ายกเลิก)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.add(5) + '<b>ตรวจสอบข้อมูลก่อนบันทึก</b>\n\n' + ui.account(wiz.username!, wiz.court, slot, true) + ui.confirm);
       return;
     }
 
@@ -413,19 +326,15 @@ async function handleAddWizardStep(
             slot: wiz.slot!,
           });
           addWizards.delete(chatId);
-          await reply(
-            '✅ เพิ่ม account สำเร็จ!\n\n' +
-              `${wiz.username} → ${wiz.court} ${wiz.slot}\n\n` +
-              'พิมพ์ /start เพื่อดู accounts ทั้งหมด'
-          );
+          await reply('✅ <b>เพิ่มบัญชีสำเร็จ</b>\n\n' + ui.account(wiz.username!, wiz.court, wiz.slot!) + '\n\n/start — ดูบัญชีทั้งหมด\n/add — เพิ่มอีกบัญชี');
           console.log(`[wizard] added account "${wiz.username}" for chat=${chatId}`);
         } catch (err) {
           addWizards.delete(chatId);
-          await reply(`❌ เกิดข้อผิดพลาด: ${err}`);
+          await reply(ui.saveError(err));
         }
       } else {
         addWizards.delete(chatId);
-        await reply('❌ ยกเลิกการเพิ่ม account แล้ว');
+        await reply('↩️ <b>ยกเลิกการเพิ่มบัญชีแล้ว</b>\n\nยังไม่มีการบันทึกข้อมูล\n/add — เริ่มใหม่');
       }
       return;
     }
@@ -454,7 +363,7 @@ async function handleUserAddWizardStep(
 
   async function reply(text: string): Promise<void> {
     try {
-      const m = await ctx.reply(text);
+      const m = await ctx.reply(text, ui.html);
       console.log(`[user-wizard] → reply ok msg_id=${m.message_id} (${text.length} chars)`);
     } catch (err) {
       console.error(`[user-wizard] → reply FAILED: ${err}`);
@@ -467,7 +376,7 @@ async function handleUserAddWizardStep(
 
   if (cancelRe.test(text)) {
     userAddWizards.delete(chatId);
-    await reply('❌ ยกเลิกการเพิ่ม user แล้ว');
+    await reply('↩️ <b>ยกเลิกการเพิ่มผู้ใช้แล้ว</b>\n\n/user add — เริ่มใหม่');
     return;
   }
 
@@ -484,42 +393,30 @@ async function handleUserAddWizardStep(
         n = parseInt(trimmed, 10);
       }
       if (!Number.isFinite(n) || n <= 0) {
-        await reply(
-          '⚠️ chat_id ต้องเป็นตัวเลขจำนวนเต็มบวก (หรือส่ง "me" สำหรับ chat_id ของคุณเอง)\n' +
-            'ส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply('⚠️ กรุณาส่ง Chat ID เป็นจำนวนเต็มบวก หรือพิมพ์ <code>me</code>' + ui.cancel);
         return;
       }
       wiz.chat_id = n;
       wiz.step = 'display_name';
-      await reply(
-        `✓ chat_id: ${n}\n\n` +
-          'ขั้นที่ 2/4: ส่ง display_name (ชื่อที่จะแสดงในระบบ)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.addUser(2) + `🆔 ${ui.code(n)}\n\n<b>ชื่อที่แสดง</b>\nกรุณาส่งชื่อที่ต้องการใช้ในระบบ ไม่เกิน 64 ตัวอักษร` + ui.cancel);
       return;
     }
 
     case 'display_name': {
       const name = text.trim();
       if (!name) {
-        await reply('⚠️ display_name ว่าง กรุณาส่งชื่ออีกครั้ง\nส่ง /cancel เพื่อยกเลิก');
+        await reply('⚠️ กรุณาส่งชื่อที่ต้องการแสดง' + ui.cancel);
         return;
       }
       if (name.length > 64) {
-        await reply('⚠️ display_name ยาวเกิน 64 ตัวอักษร กรุณาส่งชื่อสั้นกว่านี้');
+        await reply('⚠️ กรุณาใช้ชื่อไม่เกิน 64 ตัวอักษร' + ui.cancel);
         return;
       }
       wiz.display_name = name;
       wiz.step = 'role';
-      await reply(
-        `✓ display_name: ${name}\n\n` +
-          'ขั้นที่ 3/4: เลือก role:\n' +
-          '  1. friend — ผู้ใช้ทั่วไป (เปิด cron แล้วจะถูกจองอัตโนมัติ หรือส่ง /book รายรอบ)\n' +
-          '  2. owner  — เจ้าของบอท (มี owner อยู่แล้วได้แค่คนเดียว)\n\n' +
-          'ส่งหมายเลข หรือ คำว่า friend/owner\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.addUser(3) + `👤 ${ui.escapeHtml(wiz.display_name)}\n\n<b>เลือกสิทธิ์การใช้งาน</b>\n\n` +
+        '<code>1</code> 👤 <b>Friend</b>\nผู้ใช้ทั่วไป จองอัตโนมัติหรือจองรายรอบ\n\n' +
+        '<code>2</code> 👑 <b>Owner</b>\nเจ้าของบอต มีได้เพียงคนเดียว\n\nส่งหมายเลข 1 หรือ 2' + ui.cancel);
       return;
     }
 
@@ -531,24 +428,13 @@ async function handleUserAddWizardStep(
       } else if (input === '2' || input === 'owner' || input === 'เจ้าของ') {
         role = 'owner';
       } else {
-        await reply(
-          '⚠️ ไม่รู้จัก role "' + text.trim() + '"\n\n' +
-            'ส่ง 1/friend/เพื่อน หรือ 2/owner/เจ้าของ\n' +
-            'ส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply('⚠️ ส่ง 1 สำหรับ Friend หรือ 2 สำหรับ Owner' + ui.cancel);
         return;
       }
       wiz.role = role;
       wiz.step = 'confirm';
-      await reply(
-        '📋 สรุป user ใหม่:\n\n' +
-          `chat_id: ${wiz.chat_id}\n` +
-          `display_name: ${wiz.display_name}\n` +
-          `role: ${wiz.role}\n` +
-          'accounts: (ว่าง — ให้ user คนนั้นใช้ /add เพื่อเพิ่มเอง)\n\n' +
-          'ขั้นที่ 4/4: ยืนยันเพิ่ม? (ส่ง y/yes/ใช่ เพื่อยืนยัน, อย่างอื่นถือว่ายกเลิก)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.addUser(4) + `<b>ตรวจสอบข้อมูล</b>\n\n👤 ${ui.escapeHtml(wiz.display_name)}\n🆔 ${ui.code(wiz.chat_id)}\n` +
+        `🔑 ${role === 'owner' ? 'Owner' : 'Friend'}\n🏸 0 บัญชี\n\nผู้ใช้สามารถเพิ่มบัญชีเองผ่าน /add` + ui.confirm);
       return;
     }
 
@@ -562,21 +448,17 @@ async function handleUserAddWizardStep(
             role: wiz.role!,
           });
           userAddWizards.delete(chatId);
-          await reply(
-            '✅ เพิ่ม user สำเร็จ!\n\n' +
-              `${wiz.display_name} (chat_id=${wiz.chat_id}, role=${wiz.role})\n\n` +
-              'พิมพ์ /user list เพื่อดูรายชื่อทั้งหมด'
-          );
+          await reply(`✅ <b>เพิ่มผู้ใช้สำเร็จ</b>\n\n👤 ${ui.escapeHtml(wiz.display_name)} · ${wiz.role === 'owner' ? 'Owner' : 'Friend'}\n🆔 ${ui.code(wiz.chat_id)}\n\n/user list — ดูผู้ใช้ทั้งหมด`);
           console.log(
             `[user-wizard] added user "${wiz.display_name}" chat_id=${wiz.chat_id} role=${wiz.role} by owner chat=${chatId}`
           );
         } catch (err) {
           userAddWizards.delete(chatId);
-          await reply(`❌ เกิดข้อผิดพลาด: ${err}`);
+          await reply(ui.saveError(err));
         }
       } else {
         userAddWizards.delete(chatId);
-        await reply('❌ ยกเลิกการเพิ่ม user แล้ว');
+        await reply('↩️ <b>ยกเลิกการเพิ่มผู้ใช้แล้ว</b>\n\n/user add — เริ่มใหม่');
       }
       return;
     }
@@ -606,7 +488,7 @@ async function handleUserEditWizardStep(
 
   async function reply(text: string): Promise<void> {
     try {
-      const m = await ctx.reply(text);
+      const m = await ctx.reply(text, ui.html);
       console.log(`[useredit-wizard] → reply ok msg_id=${m.message_id} (${text.length} chars)`);
     } catch (err) {
       console.error(`[useredit-wizard] → reply FAILED: ${err}`);
@@ -619,7 +501,7 @@ async function handleUserEditWizardStep(
 
   if (cancelRe.test(text)) {
     userEditWizards.delete(chatId);
-    await reply('❌ ยกเลิกการแก้ account แล้ว');
+    await reply('↩️ <b>ยกเลิกการแก้ไขแล้ว</b>\n\nข้อมูลบัญชียังคงเหมือนเดิม\n/useredit — เริ่มใหม่');
     return;
   }
 
@@ -628,15 +510,7 @@ async function handleUserEditWizardStep(
       const input = text.trim();
       const num = parseInt(input, 10);
       if (isNaN(num) || num < 1 || num > user.accounts.length) {
-        const list = user.accounts
-          .map((a, i) => `  ${i + 1}. ${a.username} → ${a.court} ${a.slot}`)
-          .join('\n');
-        await reply(
-          `⚠️ ไม่รู้จัก account "${input}"\n\n` +
-            'accounts ของคุณ:\n' +
-            list +
-            '\n\nส่งหมายเลข (1-' + user.accounts.length + ') หรือ /cancel เพื่อยกเลิก'
-        );
+        await reply('⚠️ ไม่พบบัญชีนี้ กรุณาเลือกจากรายการ\n\n' + ui.accountChoices(user.accounts));
         return;
       }
       const acc = user.accounts[num - 1];
@@ -644,14 +518,8 @@ async function handleUserEditWizardStep(
       wiz.oldCourt = acc.court;
       wiz.oldSlot = acc.slot;
       wiz.step = 'pick_field';
-      await reply(
-        `✓ account: ${acc.username}\n` +
-          `ปัจจุบัน: court=${acc.court ?? '(ไม่ได้ตั้ง — ใช้ COURT_PRIORITY กลาง)'}, slot=${acc.slot}\n\n` +
-          'ขั้นที่ 2/4: ต้องการแก้อะไร?\n' +
-          '  1. court (สนาม)\n' +
-          '  2. slot (เวลา)\n\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.edit(2) + '<b>ข้อมูลปัจจุบัน</b>\n\n' + ui.account(acc.username, acc.court, acc.slot) +
+        '\n\n<b>ต้องการแก้ไขอะไร?</b>\n<code>1</code> เปลี่ยนสนาม\n<code>2</code> เปลี่ยนช่วงเวลา' + ui.cancel);
       return;
     }
 
@@ -660,30 +528,16 @@ async function handleUserEditWizardStep(
       if (input === '1' || input.toLowerCase() === 'court' || input === 'สนาม') {
         wiz.field = 'court';
         wiz.step = 'edit_court';
-        const courtList = COURTS_AVAILABLE.map((c, i) => `  ${i + 1}. ${c}`).join('\n');
-        await reply(
-          `✓ แก้ court\n\n` +
-            'ขั้นที่ 3/4: เลือกสนามใหม่:\n' +
-            courtList +
-            '\n\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>🏸 เปลี่ยนสนาม</b>\n\n' + ui.choices(COURTS_AVAILABLE, wiz.oldCourt));
         return;
       }
       if (input === '2' || input.toLowerCase() === 'slot' || input === 'เวลา') {
         wiz.field = 'slot';
         wiz.step = 'edit_slot';
-        const slotList = SLOTS_AVAILABLE.map((s, i) => `  ${i + 1}. ${s}`).join('\n');
-        await reply(
-          `✓ แก้ slot\n\n` +
-            'ขั้นที่ 3/4: เลือก slot ใหม่:\n' +
-            slotList +
-            '\n\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>🕒 เปลี่ยนช่วงเวลา</b>\n\n' + ui.choices(SLOTS_AVAILABLE, wiz.oldSlot));
         return;
       }
-      await reply(
-        '⚠️ ส่ง 1/court/สนาม หรือ 2/slot/เวลา\nส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply('⚠️ ส่ง 1 เพื่อเปลี่ยนสนาม หรือ 2 เพื่อเปลี่ยนเวลา' + ui.cancel);
       return;
     }
 
@@ -696,34 +550,17 @@ async function handleUserEditWizardStep(
       } else if (COURTS_AVAILABLE.includes(input)) {
         court = input;
       } else {
-        const courtList = COURTS_AVAILABLE.map((c, i) => `  ${i + 1}. ${c}`).join('\n');
-        await reply(
-          `⚠️ ไม่รู้จักสนาม "${input}"\n\n` +
-            `ส่งหมายเลข (1-${COURTS_AVAILABLE.length}) หรือชื่อสนาม:\n` +
-            courtList +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>⚠️ ไม่พบสนามที่เลือก</b>\n\n' + ui.choices(COURTS_AVAILABLE, wiz.oldCourt));
         return;
       }
       if (court === wiz.oldCourt) {
-        const courtList = COURTS_AVAILABLE.map((c, i) => `  ${i + 1}. ${c}`).join('\n');
-        await reply(
-          `⚠️ สนามเดิมคือ ${court} — กรุณาเลือกสนามอื่น:\n` +
-            courtList +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>ℹ️ เป็นสนามเดิม กรุณาเลือกสนามอื่น</b>\n\n' + ui.choices(COURTS_AVAILABLE, wiz.oldCourt));
         return;
       }
       wiz.newCourt = court;
       wiz.step = 'confirm';
-      await reply(
-        '📋 สรุปการแก้:\n\n' +
-          `account: ${wiz.username}\n` +
-          `court: ${wiz.oldCourt} → ${court}\n` +
-          `slot: ${wiz.oldSlot} (ไม่เปลี่ยน)\n\n` +
-          'ขั้นที่ 4/4: ยืนยัน? (ส่ง y/yes/ใช่ เพื่อยืนยัน, อย่างอื่นถือว่ายกเลิก)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.step('✏️ ยืนยันการแก้ไข', 4) + `👤 ${ui.code(wiz.username)}\n\n🏸 <b>เปลี่ยนสนาม</b>\n` +
+        `เดิม　${ui.courtName(wiz.oldCourt)}\nใหม่　<b>${ui.courtName(court)}</b>\n\n🕒 ${ui.timeRange(wiz.oldSlot!)} · คงเดิม` + ui.confirm);
       return;
     }
 
@@ -736,41 +573,24 @@ async function handleUserEditWizardStep(
       } else if (SLOTS_AVAILABLE.includes(input)) {
         slot = input;
       } else {
-        const slotList = SLOTS_AVAILABLE.map((s, i) => `  ${i + 1}. ${s}`).join('\n');
-        await reply(
-          `⚠️ ไม่รู้จัก slot "${input}"\n\n` +
-            `ส่งหมายเลข (1-${SLOTS_AVAILABLE.length}) หรือชื่อ slot:\n` +
-            slotList +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>⚠️ ไม่พบช่วงเวลาที่เลือก</b>\n\n' + ui.choices(SLOTS_AVAILABLE, wiz.oldSlot));
         return;
       }
       if (slot === wiz.oldSlot) {
-        const slotList = SLOTS_AVAILABLE.map((s, i) => `  ${i + 1}. ${s}`).join('\n');
-        await reply(
-          `⚠️ slot เดิมคือ ${slot} — กรุณาเลือก slot อื่น:\n` +
-            slotList +
-            '\nส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.edit(3) + '<b>ℹ️ เป็นเวลาเดิม กรุณาเลือกเวลาอื่น</b>\n\n' + ui.choices(SLOTS_AVAILABLE, wiz.oldSlot));
         return;
       }
       wiz.newSlot = slot;
       wiz.step = 'confirm';
-      await reply(
-        '📋 สรุปการแก้:\n\n' +
-          `account: ${wiz.username}\n` +
-          `court: ${wiz.oldCourt} (ไม่เปลี่ยน)\n` +
-          `slot: ${wiz.oldSlot} → ${slot}\n\n` +
-          'ขั้นที่ 4/4: ยืนยัน? (ส่ง y/yes/ใช่ เพื่อยืนยัน, อย่างอื่นถือว่ายกเลิก)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.step('✏️ ยืนยันการแก้ไข', 4) + `👤 ${ui.code(wiz.username)}\n\n🕒 <b>เปลี่ยนช่วงเวลา</b>\n` +
+        `เดิม　${ui.timeRange(wiz.oldSlot!)}\nใหม่　<b>${ui.timeRange(slot)}</b>\n\n🏸 ${ui.courtName(wiz.oldCourt)} · คงเดิม` + ui.confirm);
       return;
     }
 
     case 'confirm': {
       if (!confirmRe.test(text)) {
         userEditWizards.delete(chatId);
-        await reply('❌ ยกเลิกการแก้ account แล้ว');
+        await reply('↩️ <b>ยกเลิกการแก้ไขแล้ว</b>\n\nข้อมูลบัญชียังคงเหมือนเดิม\n/useredit — เริ่มใหม่');
         return;
       }
       try {
@@ -782,17 +602,13 @@ async function handleUserEditWizardStep(
         const finalCourt = wiz.field === 'court' ? wiz.newCourt! : wiz.oldCourt!;
         const finalSlot = wiz.field === 'slot' ? wiz.newSlot! : wiz.oldSlot!;
         userEditWizards.delete(chatId);
-        await reply(
-          '✅ แก้ account สำเร็จ!\n\n' +
-            `${wiz.username} → ${finalCourt} ${finalSlot}\n\n` +
-            'พิมพ์ /start เพื่อดู accounts ทั้งหมด'
-        );
+        await reply('✅ <b>บันทึกการแก้ไขแล้ว</b>\n\n' + ui.account(wiz.username!, finalCourt, finalSlot) + '\n\n/start — ดูบัญชีทั้งหมด');
         console.log(
           `[useredit-wizard] edited account "${wiz.username}" field=${wiz.field} chat=${chatId}`
         );
       } catch (err) {
         userEditWizards.delete(chatId);
-        await reply(`❌ เกิดข้อผิดพลาด: ${err}`);
+        await reply(ui.saveError(err));
       }
       return;
     }
@@ -846,7 +662,7 @@ bot.on('text', async (ctx) => {
   // actually hit Telegram (not just that the handler ran).
   async function reply(text: string): Promise<void> {
     try {
-      const m = await ctx.reply(text);
+      const m = await ctx.reply(text, ui.html);
       console.log(`[bot] → reply ok msg_id=${m.message_id} (${text.length} chars)`);
     } catch (err) {
       console.error(`[bot] → reply FAILED: ${err}`);
@@ -861,127 +677,76 @@ bot.on('text', async (ctx) => {
         // the owner, who will use /user add to register them. This is the
         // only practical way to learn a Telegram chat_id without the user
         // inspecting client-side debug info themselves.
-        await reply(
-          '❌ คุณยังไม่ได้ลงทะเบียนในระบบ\n\n' +
-            '🔑 chat_id ของคุณ: ' + ctx.chat.id + '\n\n' +
-            'ส่ง chat_id นี้ให้เจ้าของบอท เพื่อให้ owner ใช้คำสั่ง /user add\n' +
-            'ลงทะเบียนคุณเข้าระบบ (ไม่ต้องแก้ source code)'
-        );
+        await reply(ui.register(ctx.chat.id));
         return;
       }
-      await reply(
-        `สวัสดี ${user.display_name}! 👋\n\n` +
-          `คุณมี ${user.accounts.length} account ลงทะเบียนไว้:\n` +
-          `${formatAccountList(user)}\n\n` +
-          `➕ /add      → เพิ่ม account ใหม่\n` +
-          `✏️  /useredit → แก้ court/slot ของ account\n` +
-          `📅 /book    → จองทั้งหมดรอบ 12:00 ถัดไป\n` +
-          `❌ /cancel  → ยกเลิกการจองที่ค้างไว้\n` +
-          `📊 /status  → ดูผลล่าสุด\n` +
-          `⏰ /cron    → เปิด/ปิดจองอัตโนมัติ 12:00\n` +
-          `👥 /user    → จัดการ user (owner เท่านั้น)\n` +
-          `ℹ️  /help   → คำสั่งทั้งหมด`
-      );
+      await reply(ui.welcome(user));
       return;
     }
 
     case '/help': {
-      const ownerBlock =
-        user?.role === 'owner'
-          ? '\n👥 /user list  — ดูรายชื่อ user ที่ลงทะเบียน (owner)\n' +
-            '👥 /user add   — เพิ่ม user ใหม่ผ่าน wizard (owner)\n'
-          : '';
-      await reply(
-        'คำสั่งทั้งหมด:\n\n' +
-          '/start     — ดู account ที่ลงทะเบียน\n' +
-          '/add       — เพิ่ม account ใหม่ (5 ขั้น)\n' +
-          '/useredit  — แก้ court หรือ slot ของ account ที่ลงทะเบียน (4 ขั้น)\n' +
-          '/book      — จองรอบ 12:00 ถัดไป (ทั้งหมด)\n' +
-          '/cancel    — ยกเลิกการจองที่จองค้างไว้\n' +
-          '/status    — ดูผลล่าสุด\n' +
-          '/cron      — เปิด/ปิดจองอัตโนมัติ (/cron on | /cron off | /cron status)\n' +
-          '/help      — คำสั่งนี้' +
-          ownerBlock +
-          '\n\nหลัง /book บอทจะรอจนถึง 12:00 น. แล้วจองให้อัตโนมัติ\n' +
-          'ผลจะถูกส่งกลับมาที่แชทนี้'
-      );
+      await reply(ui.help(user?.role === 'owner'));
       return;
     }
 
     case '/book': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน กรุณาติดต่อเจ้าของบอท');
+        await reply(ui.unregistered);
         return;
       }
       if (user.accounts.length === 0) {
-        await reply('⚠️  คุณไม่มี account ลงทะเบียน');
+        await reply('📭 <b>ยังไม่มีบัญชีสำหรับจอง</b>\n\n➕ /add — เพิ่มบัญชี');
         return;
       }
       // cron=on friend is auto-booked at noon — /book is redundant. Tell them
       // instead of silently setting a flag the scheduler will ignore.
       // Owner is unaffected (always auto-booked).
       if (user.role === 'friend' && isCronEnabled(ctx.chat.id)) {
-        await reply(
-          '🟢 คุณเปิด cron อยู่แล้ว\n\n' +
-            'บอทจะจอง account ของคุณตอน 12:00 น. อัตโนมัติ\n' +
-            'ไม่ต้องส่ง /book ทุกรอบ\n\n' +
-            'ส่ง /cron off ถ้าไม่ต้องการจองอัตโนมัติ'
-        );
+        await reply('🟢 <b>เปิดจองอัตโนมัติอยู่แล้ว</b>\n\nระบบจะจองทุกวันเวลา <b>12:00 น.</b>\nไม่ต้องส่ง /book ซ้ำครับ\n\n/cron off — ปิดจองอัตโนมัติ');
         return;
       }
       markPending(ctx.chat.id, true);
       const target = nextNoon();
       const diff = target.getTime() - Date.now();
-      await reply(
-        `⏰ รับคำขอแล้ว!\n\n` +
-          `จะจอง ${user.accounts.length} account ตอน ${target.toLocaleTimeString('th-TH')} น.\n` +
-          `อีก ${formatDuration(diff)}\n\n` +
-          `ผลจะส่งกลับอัตโนมัติ`
-      );
+      await reply(`✅ <b>รับคำขอจองแล้ว</b>\n\n🏸 จำนวน <b>${user.accounts.length} บัญชี</b>\n🕛 รอบจอง <b>${target.toTimeString().slice(0, 5)} น.</b>\n` +
+        `⏳ อีก ${formatDuration(diff)}\n\nระบบจะแจ้งผลในแชตนี้\n\n/cancel — ยกเลิกคำขอ`);
       return;
     }
 
     case '/cancel': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน');
+        await reply(ui.unregistered);
         return;
       }
       if (!user.pending_booking) {
-        await reply('ℹ️  ไม่มีการจองค้างอยู่');
+        await reply('ℹ️ <b>ไม่มีคำขอจองที่รอดำเนินการ</b>\n\n/book — จองรอบถัดไป');
         return;
       }
       markPending(ctx.chat.id, false);
-      await reply('❌ ยกเลิกการจองแล้ว');
+      await reply('✅ <b>ยกเลิกคำขอจองแล้ว</b>\n\n/book — ส่งคำขอใหม่');
       return;
     }
 
     case '/status': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน');
+        await reply(ui.unregistered);
         return;
       }
       if (!user.last_result) {
-        await reply('ℹ️  ยังไม่เคยจอง — พิมพ์ /book เพื่อจอง');
+        await reply('📭 <b>ยังไม่มีประวัติการจอง</b>\n\n🏸 /book — จองรอบถัดไป');
         return;
       }
       const r = user.last_result;
-      const lines: string[] = [
-        `📊 ผลล่าสุด — ${user.display_name}`,
-        `เมื่อ: ${new Date(r.triggered_at).toLocaleString('th-TH')}`,
-        '',
-      ];
-      for (const a of r.accounts) {
-        const tag = a.status === 'PASS' ? '✅' : a.status === 'DRY-RUN' ? '◉' : '❌';
-        const detail = a.status === 'PASS' ? `${a.court_booked ?? a.court} ${a.slot}` : a.fail_reason ?? a.status;
-        lines.push(`${tag} ${a.username}  ${detail}`);
-      }
-      await reply(lines.join('\n'));
+      await reply(`📋 <b>ผลการจองล่าสุด</b>\n\n👤 ${ui.escapeHtml(user.display_name)}\n` +
+        `📅 ${new Date(r.triggered_at).toLocaleString('th-TH', { dateStyle: 'medium', timeStyle: 'short' })}\n\n` +
+        `<b>ยืนยันแล้ว ${r.accounts.filter(a => a.status === 'PASS' && a.verified === true).length}/${r.accounts.length} บัญชี</b>` +
+        ui.divider + formatAccountResults(r.accounts));
       return;
     }
 
     case '/cron': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน กรุณาติดต่อเจ้าของบอท');
+        await reply(ui.unregistered);
         return;
       }
       const parts = text.split(/\s+/);
@@ -991,59 +756,33 @@ bot.on('text', async (ctx) => {
       // /book's pattern: read-only is safe; the toggle itself is gated below).
       if (sub === 'status' || sub === '') {
         const on = isCronEnabled(ctx.chat.id);
-        const tag = on ? '🟢 ON' : '🔴 OFF';
-        // ON: same message for both roles — auto-booked at noon.
-        // OFF: differs by role — friend opts in per round via /book; owner is
-        // always implicitly opted-in (just /book anyway), skip-notice wording.
-        const explain = on
-          ? 'บอทจะจอง account ของคุณตอน 12:00 ตามปกติ'
-          : user.role === 'friend'
-            ? 'บอทจะจองเฉพาะเมื่อคุณส่ง /book\nส่ง /cron on เพื่อเปิดจองอัตโนมัติ'
-            : 'บอทจะข้ามการจอง account ของคุณตอน 12:00 (จะ DM แจ้งทุกครั้งที่ถูกข้าม)';
-        await reply(
-          `⏰ สถานะ cron — ${tag}\n\n${explain}\n\n` +
-            'ส่ง /cron on  เพื่อเปิด\n' +
-            'ส่ง /cron off เพื่อปิด'
-        );
+        await reply(ui.cronStatus(on, user.role === 'owner'));
         return;
       }
 
       if (sub === 'on') {
         setCronEnabled(ctx.chat.id, true);
-        await reply(
-          '🟢 เปิด cron แล้ว\n\n' +
-            'บอทจะจอง account ของคุณตอน 12:00 ตามปกติ\n' +
-            'ส่ง /cron off เมื่อต้องการหยุดชั่วคราว'
-        );
+        await reply('🟢 <b>เปิดจองอัตโนมัติแล้ว</b>\n\nระบบจะจองทุกวันเวลา <b>12:00 น.</b>\n\n/cron off — หยุดจองอัตโนมัติ');
         return;
       }
 
       if (sub === 'off') {
         setCronEnabled(ctx.chat.id, false);
-        await reply(
-          '🔴 ปิด cron แล้ว\n\n' +
-            'บอทจะข้ามการจอง account ของคุณตอน 12:00 น. (จะ DM แจ้งทุกครั้งที่ถูกข้าม)\n' +
-            'ส่ง /cron on เมื่อต้องการเปิดกลับ'
-        );
+        await reply('⚪ <b>ปิดจองอัตโนมัติแล้ว</b>\n\nระบบจะหยุดจองอัตโนมัติให้คุณ\n\n/cron on — เปิดใช้งานอีกครั้ง');
         return;
       }
 
-      await reply(
-        '⏰ จัดการ cron (จองอัตโนมัติตอน 12:00)\n\n' +
-          '/cron on      — เปิด cron ของคุณ\n' +
-          '/cron off     — ปิด cron ของคุณ (บอทจะข้ามรอบ 12:00 + แจ้งเตือน)\n' +
-          '/cron status  — ดูสถานะปัจจุบัน'
-      );
+      await reply(ui.cronMenu);
       return;
     }
 
     case '/user': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน กรุณาติดต่อเจ้าของบอท');
+        await reply(ui.unregistered);
         return;
       }
       if (user.role !== 'owner') {
-        await reply('❌ คำสั่ง /user สำหรับ owner เท่านั้น');
+        await reply('🔒 คำสั่งนี้สำหรับเจ้าของบอตเท่านั้น');
         return;
       }
       const parts = text.split(/\s+/);
@@ -1052,94 +791,61 @@ bot.on('text', async (ctx) => {
       if (sub === 'list') {
         const all = getAllUsers();
         if (all.length === 0) {
-          await reply('ℹ️  ยังไม่มี user ลงทะเบียน');
+          await reply('📭 <b>ยังไม่มีผู้ใช้ในระบบ</b>\n\n/user add — เพิ่มผู้ใช้ใหม่');
           return;
         }
-        const lines: string[] = [`👥 Users ที่ลงทะเบียน (${all.length} คน)`, '━━━━━━━━━━━━━━━━━━'];
-        for (const u of all) {
-          const tag = u.role === 'owner' ? '👑' : '👤';
-          const pending = u.pending_booking ? ' · ⏳pending' : '';
-          const acct = u.accounts.length;
-          lines.push(`${tag} ${u.display_name}`);
-          lines.push(`   chat_id=${u.chat_id} · role: ${u.role} · accounts: ${acct}${pending}`);
-        }
-        lines.push('━━━━━━━━━━━━━━━━━━');
-        lines.push('พิมพ์ /user add เพื่อเพิ่ม user ใหม่');
-        await reply(lines.join('\n'));
+        await reply(ui.users(all));
         return;
       }
 
       if (sub === 'add') {
         if (userAddWizards.has(ctx.chat.id)) {
-          await reply('⚠️ คุณอยู่ในขั้นตอน /user add อยู่แล้ว — ส่ง /cancel เพื่อเริ่มใหม่');
+          await reply('ℹ️ คุณกำลังเพิ่มผู้ใช้อยู่ พิมพ์ /cancel หากต้องการเริ่มใหม่');
           return;
         }
         userAddWizards.set(ctx.chat.id, { step: 'chat_id', startedAt: Date.now() });
-        await reply(
-          '➕ เพิ่ม user ใหม่ (owner เท่านั้น)\n\n' +
-            'ขั้นที่ 1/4: ส่ง chat_id ของ Telegram user ที่ต้องการเพิ่ม\n' +
-            '(ให้ user คนนั้นส่ง /start มาที่บอทก่อน — บอทจะตอบด้วย chat_id ของเขา)\n' +
-            'หรือส่ง "me" เพื่อใช้ chat_id ของคุณเอง\n\n' +
-            'ส่ง /cancel เพื่อยกเลิก'
-        );
+        await reply(ui.addUser(1) + '<b>Telegram Chat ID</b>\n\nกรุณาส่ง Chat ID ของผู้ใช้ที่ต้องการเพิ่ม\n\n💡 ให้ผู้ใช้พิมพ์ /start เพื่อดู ID หรือพิมพ์ <code>me</code> เพื่อใช้ ID ของคุณ' + ui.cancel);
         return;
       }
 
       // /user with no subcommand — show help
-      await reply(
-        '👥 จัดการ user (owner เท่านั้น)\n\n' +
-          '/user list — แสดงรายชื่อ user ที่ลงทะเบียนทั้งหมด\n' +
-          '/user add  — เพิ่ม user ใหม่ (wizard 4 ขั้น)\n\n' +
-          'พิมพ์ /user list หรือ /user add'
-      );
+      await reply(ui.userMenu);
       return;
     }
 
     case '/add': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน กรุณาติดต่อเจ้าของบอท');
+        await reply(ui.unregistered);
         return;
       }
       if (user.role !== 'owner' && user.role !== 'friend') {
-        await reply('❌ คุณไม่มีสิทธิ์เพิ่ม account');
+        await reply('🔒 คุณไม่มีสิทธิ์เพิ่มบัญชี กรุณาติดต่อเจ้าของบอต');
         return;
       }
       if (addWizards.has(ctx.chat.id)) {
-        await reply('⚠️ คุณอยู่ในขั้นตอน /add อยู่แล้ว — ส่ง /cancel เพื่อเริ่มใหม่');
+        await reply('ℹ️ คุณกำลังเพิ่มบัญชีอยู่ พิมพ์ /cancel หากต้องการเริ่มใหม่');
         return;
       }
       addWizards.set(ctx.chat.id, { step: 'username', startedAt: Date.now() });
-      await reply(
-        '➕ เพิ่ม account ใหม่\n\n' +
-          'ขั้นที่ 1/5: ส่ง username (เลขประจำตัวผู้ใช้ของสนาม)\n' +
-          'ส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.add(1) + '<b>ชื่อผู้ใช้</b>\n\nกรุณาส่งชื่อผู้ใช้ที่ใช้เข้าสู่เว็บไซต์จองสนาม' + ui.cancel);
       return;
     }
 
     case '/useredit': {
       if (!user) {
-        await reply('❌ คุณไม่ได้ลงทะเบียน กรุณาติดต่อเจ้าของบอท');
+        await reply(ui.unregistered);
         return;
       }
       if (user.accounts.length === 0) {
-        await reply('⚠️ คุณไม่มี account ให้แก้ — ใช้ /add เพื่อเพิ่มก่อน');
+        await reply('📭 ยังไม่มีบัญชีให้แก้ไข เพิ่มบัญชีได้ที่ /add');
         return;
       }
       if (userEditWizards.has(ctx.chat.id)) {
-        await reply('⚠️ คุณอยู่ในขั้นตอน /useredit อยู่แล้ว — ส่ง /cancel เพื่อเริ่มใหม่');
+        await reply('ℹ️ คุณกำลังแก้ไขบัญชีอยู่ พิมพ์ /cancel หากต้องการเริ่มใหม่');
         return;
       }
       userEditWizards.set(ctx.chat.id, { step: 'pick_account', startedAt: Date.now() });
-      const list = user.accounts
-        .map((a, i) => `  ${i + 1}. ${a.username} → ${a.court} ${a.slot}`)
-        .join('\n');
-      await reply(
-        `✏️ แก้ account\n\n` +
-          'ขั้นที่ 1/4: เลือก account ที่ต้องการแก้:\n' +
-          list +
-          '\n\nส่ง /cancel เพื่อยกเลิก'
-      );
+      await reply(ui.edit(1) + '<b>เลือกบัญชีที่ต้องการแก้ไข</b>\n\n' + ui.accountChoices(user.accounts));
       return;
     }
 
@@ -1147,35 +853,16 @@ bot.on('text', async (ctx) => {
       if (!user) {
         // Unregistered user typed something other than /start. Tell them
         // their chat_id anyway — they may not know to type /start first.
-        await reply(
-          '🤔 ไม่รู้จักคำสั่ง "' + cmd + '"\n\n' +
-            'คุณยังไม่ได้ลงทะเบียน — chat_id ของคุณคือ ' + ctx.chat.id + '\n' +
-            'ส่งให้เจ้าของบอทเพื่อลงทะเบียนผ่าน /user add'
-        );
+        await reply(`🤔 ไม่พบคำสั่ง ${ui.code(cmd)}\n\n` + ui.register(ctx.chat.id));
         return;
       }
-      await reply(
-        `🤔 ไม่รู้จักคำสั่ง "${cmd}"\n\nพิมพ์ /help ดูคำสั่งทั้งหมด`
-      );
+      await reply(`🤔 ไม่พบคำสั่ง ${ui.code(cmd)}\n\n/help — ดูคำสั่งทั้งหมด`);
       return;
     }
   }
 });
 
 // ---- Scheduler wiring ----
-
-/** Map bookingEngine results to the lighter AccountResult shape for storage/Telegram. */
-function toAccountResults(results: BookingResult[]): AccountResult[] {
-  return results.map((r) => ({
-    username: r.username,
-    court: r.court_attempted,
-    slot: r.slot,
-    status: r.status,
-    fail_reason: r.fail_reason,
-    court_booked: r.court_booked,
-    duration_ms: r.duration_ms,
-  }));
-}
 
 /** Send a prewarm DM with 1 retry (maxAttempts=2) on transient network
  *  blips. 5s backoff between attempts — the prewarm window is 5 minutes
@@ -1197,7 +884,7 @@ async function sendNoticeWithRetry(
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await sendTelegramMessage(chatId, text);
+      await sendTelegramMessage(chatId, text, { parseMode: 'HTML' });
       return;
     } catch (err) {
       lastErr = err;
@@ -1238,51 +925,12 @@ async function sendPrewarmNoticesForBooking(
       return;
     }
 
-    const fmtTime = (d: Date): string => d.toTimeString().slice(0, 8);
-    const fmtSlot = (s: string): string => s.replace('_', '-');
-    const leadMin = Math.round(
-      (fireTime.getTime() - cronFireAt.getTime()) / 60_000
-    );
-
     for (const user of users) {
       // Per-user try/catch: one Telegram send failing must NOT block the
       // rest. Each user gets their own sendTelegramMessage() call and their
       // own log line.
       try {
-        // Group accounts by slot, then sort each group by username for stable
-        // display. After the slot-first / court-priority-second refactor the
-        // per-account `court` field is vestigial — every account honors the
-        // global COURT_PRIORITY list. Display by slot reflects the actual
-        // invariant the bot upholds at noon.
-        const bySlot = new Map<string, typeof user.accounts>();
-        for (const acc of user.accounts) {
-          const list = bySlot.get(acc.slot) ?? [];
-          list.push(acc);
-          bySlot.set(acc.slot, list);
-        }
-        for (const list of bySlot.values()) {
-          list.sort((a, b) => a.username.localeCompare(b.username));
-        }
-
-        const lines: string[] = [];
-        lines.push(`⏰ ตื่นแล้ว! Pre-warm เริ่ม ${fmtTime(cronFireAt)}`);
-        lines.push(`━━━━━━━━━━━━━━━━━━`);
-        lines.push('');
-        lines.push(`📅 จะจองตอน ${fmtTime(fireTime)} น.`);
-        lines.push(`👤 ${user.display_name} · ${user.accounts.length} accounts`);
-        lines.push(`⏳ เหลืออีก ${leadMin} นาที`);
-        lines.push('');
-        lines.push(`🎯 แผนจอง:`);
-        for (const [slot, accounts] of bySlot) {
-          lines.push(`   🕒 ${fmtSlot(slot)} (${accounts.length} คิว)`);
-          for (const acc of accounts) {
-            lines.push(`      • ${acc.username}`);
-          }
-        }
-        lines.push('');
-        lines.push(`━━━━━━━━━━━━━━━━━━`);
-        lines.push(`🛠  [Login → เลือก court (priority) → เลือก slot → ยืนยัน]`);
-        const text = lines.join('\n');
+        const text = ui.prewarm(user.display_name, user.accounts, fireTime, cronFireAt);
 
         await sendNoticeWithRetry(user.chat_id, text);
         console.log(`[cron] prewarm notice sent to ${user.display_name} (${user.accounts.length} accts)`);
@@ -1350,11 +998,7 @@ async function runScheduledBooking(): Promise<void> {
     if (!isCronEnabled(owner.chat_id)) {
       console.log(`[scheduler] skipping owner ${owner.display_name} (cron disabled)`);
       try {
-        await sendTelegramMessage(
-          owner.chat_id,
-          '🔴 ข้ามรอบ 12:00 เนื่องจากคุณปิด cron ไว้\n\n' +
-            'ส่ง /cron on เพื่อเปิดกลับมาจองอัตโนมัติ'
-        );
+        await sendTelegramMessage(owner.chat_id, ui.skipped, { parseMode: 'HTML' });
       } catch (err) {
         console.warn(`[scheduler] failed to send skip notice to owner: ${err}`);
       }
@@ -1366,11 +1010,7 @@ async function runScheduledBooking(): Promise<void> {
     if (!isCronEnabled(friend.chat_id)) {
       console.log(`[scheduler] skipping friend ${friend.display_name} (cron disabled since filter)`);
       try {
-        await sendTelegramMessage(
-          friend.chat_id,
-          '🔴 ข้ามรอบ 12:00 เนื่องจากคุณปิด cron ไว้\n\n' +
-            'ส่ง /cron on เพื่อเปิดกลับมาจองอัตโนมัติ'
-        );
+        await sendTelegramMessage(friend.chat_id, ui.skipped, { parseMode: 'HTML' });
       } catch (err) {
         console.warn(`[scheduler] failed to send skip notice to ${friend.display_name}: ${err}`);
       }
@@ -1401,7 +1041,7 @@ async function runScheduledBooking(): Promise<void> {
     start: number;
     count: number;
     settled: number;
-    results: BookingResult[];
+    results: AccountResult[];
   }
   const groups: Group[] = [];
   const flat: User['accounts'] = [];
@@ -1412,7 +1052,7 @@ async function runScheduledBooking(): Promise<void> {
       start: flat.length,
       count: u.accounts.length,
       settled: 0,
-      results: new Array<BookingResult>(u.accounts.length),
+      results: new Array<AccountResult>(u.accounts.length),
     };
     groups.push(g);
     for (const acc of u.accounts) {
@@ -1435,13 +1075,14 @@ async function runScheduledBooking(): Promise<void> {
   // DM each user the moment THEIR accounts are all settled — one slow account
   // in another group no longer delays this user's report.
   const dmGroup = (g: Group): void => {
-    const accts = toAccountResults(g.results);
+    const accts = g.results;
     setLastResult(g.user.chat_id, { triggered_at: fireTime.toISOString(), accounts: accts });
     const totalMs = Math.max(0, Date.now() - fireTime.getTime());
     dmPromises.push(
       sendTelegramMessage(
         g.user.chat_id,
-        formatResultsForUser(g.user.display_name, accts, modeLabel, totalMs)
+        formatResultsForUser(g.user.display_name, accts, modeLabel, totalMs),
+        { parseMode: 'HTML' }
       ).catch((err) =>
         console.warn(`[scheduler] failed to DM ${g.user.display_name}: ${err}`)
       )
@@ -1458,7 +1099,7 @@ async function runScheduledBooking(): Promise<void> {
     reporter.settle(index, result);
     const g = indexToGroup[index];
     if (!g) return;
-    g.results[index - g.start] = result;
+    g.results[index - g.start] = toAccountResult(result);
     g.settled += 1;
     if (g.settled === g.count) {
       try {
@@ -1492,7 +1133,7 @@ async function runScheduledBooking(): Promise<void> {
     for (const g of groups) {
       if (g.settled < g.count) {
         try {
-          await sendTelegramMessage(g.user.chat_id, `❌ เกิดข้อผิดพลาดระหว่างจอง: ${err}`);
+          await sendTelegramMessage(g.user.chat_id, `🚨 <b>เกิดข้อผิดพลาดระหว่างจอง</b>\n\n${ui.code(err)}\n\nกรุณาตรวจสอบรายการจองในเว็บไซต์`, { parseMode: 'HTML' });
         } catch {
           /* ignore */
         }
@@ -1511,8 +1152,9 @@ async function runScheduledBooking(): Promise<void> {
       await sendTelegramMessage(
         owner.chat_id,
         formatSummaryForOwner(
-          groups.map((g) => ({ user: g.user.display_name, accounts: toAccountResults(g.results) }))
-        )
+          groups.map((g) => ({ user: g.user.display_name, accounts: g.results, owner: g.user.role === 'owner' }))
+        ),
+        { parseMode: 'HTML' }
       );
     } catch (err) {
       console.warn(`[scheduler] failed to DM owner summary: ${err}`);
@@ -1542,7 +1184,7 @@ async function watchdogTick(): Promise<void> {
           console.warn('[watchdog] no owner to alert');
           return;
         }
-        await sendTelegramMessage(owner.chat_id, text);
+        await sendTelegramMessage(owner.chat_id, text, { parseMode: 'HTML' });
       },
     });
   } catch (err) {
