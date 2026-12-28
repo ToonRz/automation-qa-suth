@@ -52,7 +52,10 @@ function booked(a: AccountResult): string {
 }
 
 export function formatAccountResults(accounts: AccountResult[]): string {
-  const g = group(accounts);
+  return formatGroups(group(accounts), accounts.length);
+}
+
+function formatGroups(g: ReturnType<typeof group>, total: number): string {
   const sections: string[] = [];
   if (g.confirmed.length) {
     sections.push(`✅ <b>จองสำเร็จ · ${g.confirmed.length}</b>\n\n` +
@@ -71,7 +74,7 @@ export function formatAccountResults(accounts: AccountResult[]): string {
   }
   if (g.unknown.length || g.ERROR.length) {
     sections.push('🔍 กรุณาตรวจสอบรายการที่ยังไม่ยืนยันหรือเกิดข้อผิดพลาดในหน้าเว็บจองสนาม');
-  } else if (g.FAIL.length === accounts.length && accounts.length) {
+  } else if (g.FAIL.length === total && total) {
     sections.push('💡 เปลี่ยนช่วงเวลาจองได้ที่ /useredit');
   }
   return sections.join('\n\n');
@@ -101,13 +104,13 @@ export function formatResultsForUser(
   const title = all ? '🎉 จองสำเร็จครบทุกบัญชี' : n && g.FAIL.length === n ? '😔 วันนี้จองไม่สำเร็จ' : '🏸 ผลการจองสนาม';
   const count = g['DRY-RUN'].length ? `${n} บัญชี` : `ยืนยันแล้ว ${g.confirmed.length}/${n} บัญชี`;
   return `<b>${title}</b>\n\n👤 ${escapeHtml(displayName)}\n<b>${count}</b> · ${duration}` +
-    divider + formatAccountResults(accounts) + (all ? divider + '🏸 ยืนยันรายการจองครบแล้ว เจอกันที่สนามครับ!' : '');
+    divider + formatGroups(g, n) + (all ? divider + '🏸 ยืนยันรายการจองครบแล้ว เจอกันที่สนามครับ!' : '');
 }
 
 export function formatSummaryForOwner(allResults: { user: string; accounts: AccountResult[]; owner?: boolean }[]): string {
-  const accounts = allResults.flatMap(r => r.accounts);
-  const g = group(accounts);
+  const accounts = allResults.length === 1 ? allResults[0].accounts : allResults.flatMap(r => r.accounts);
   const n = accounts.length;
+  const g = group(accounts);
   const ok = g.confirmed.length;
   const all = n > 0 && ok === n;
   const pct = n ? Math.round(100 * ok / n) : 0;
@@ -117,7 +120,7 @@ export function formatSummaryForOwner(allResults: { user: string; accounts: Acco
     `<b>ยืนยันแล้ว ${ok}/${n} บัญชี</b>\n${code('█'.repeat(bars) + '░'.repeat(10 - bars))} <b>${pct}%</b>`;
   const counts = all || (n && g['DRY-RUN'].length === n) ? '' : `\n\n🟡 ยังไม่ยืนยัน ${g.unknown.length}\n❌ จองไม่สำเร็จ ${g.FAIL.length}\n⚠️ เกิดข้อผิดพลาด ${g.ERROR.length}`;
   const users = allResults.map(r => {
-    const count = group(r.accounts).confirmed.length;
+    const count = all ? r.accounts.length : r.accounts.filter(a => category(a) === 'confirmed').length;
     const score = g['DRY-RUN'].length ? `${r.accounts.length} บัญชี` : `${count}/${r.accounts.length}`;
     const label = `${r.owner ? '👑' : '👤'} <b>${escapeHtml(r.user)}</b> · ${score}`;
     if (all) return label + ' ✅';

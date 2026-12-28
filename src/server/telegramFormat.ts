@@ -4,13 +4,24 @@ export const divider = '\n\n───────────────\n\n';
 export const html = { parse_mode: 'HTML' } as const;
 
 export function escapeHtml(value: unknown): string {
-  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const text = String(value);
+  if (!/[&<>]/.test(text)) return text;
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 export const code = (value: unknown) => `<code>${escapeHtml(value)}</code>`;
 export const timeRange = (slot: string) => escapeHtml(slot.replace('_', ' – '));
-export const courtName = (court?: string) =>
-  court ? escapeHtml(court.replace(/^แบดมินตัน\s*/, 'สนาม ')) : 'ตามลำดับสนามกลาง';
+// Only court labels are shared between messages. Keep the cache bounded.
+const courtLabels = new Map<string, string>();
+export function courtName(court?: string): string {
+  if (!court) return 'ตามลำดับสนามกลาง';
+  let label = courtLabels.get(court);
+  if (!label) {
+    label = escapeHtml(court.replace(/^แบดมินตัน\s*/, 'สนาม '));
+    if (courtLabels.size < 32) courtLabels.set(court, label);
+  }
+  return label;
+}
 
 type Entry = { username: string; slot: string };
 
@@ -18,15 +29,22 @@ type Entry = { username: string; slot: string };
 export function bySlot<T extends Entry>(accounts: T[], line: (a: T) => string, showCount = false): string {
   const groups = new Map<string, T[]>();
   for (const a of accounts) {
-    if (!groups.has(a.slot)) groups.set(a.slot, []);
-    groups.get(a.slot)!.push(a);
+    const group = groups.get(a.slot);
+    if (group) group.push(a);
+    else groups.set(a.slot, [a]);
   }
-  return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([slot, list]) => {
-    const count = showCount ? ` · ${list.length} บัญชี` : '';
-    const rows = list.sort((a, b) => a.username.localeCompare(b.username))
-      .map((a, i) => `${i === list.length - 1 ? '└' : '├'} ${line(a)}`);
-    return `🕒 <b>${timeRange(slot)}</b>${count}\n${rows.join('\n')}`;
-  }).join('\n\n');
+  let text = '';
+  for (const slot of [...groups.keys()].sort((a, b) => a.localeCompare(b))) {
+    const list = groups.get(slot)!;
+    list.sort((a, b) => a.username.localeCompare(b.username));
+    if (text) text += '\n\n';
+    text += '🕒 <b>' + timeRange(slot) + '</b>';
+    if (showCount) text += ' · ' + list.length + ' บัญชี';
+    for (let i = 0; i < list.length; i++) {
+      text += (i === list.length - 1 ? '\n└ ' : '\n├ ') + line(list[i]);
+    }
+  }
+  return text;
 }
 
 export function prewarm(name: string, accounts: Entry[], fire: Date, start: Date): string {

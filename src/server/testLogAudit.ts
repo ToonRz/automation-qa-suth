@@ -446,11 +446,18 @@ class Harness {
     }
   }
 
-  async shutdown(): Promise<void> {
+  async shutdown(pendingCloses?: Promise<void>[]): Promise<void> {
     this.releaseAll();
     await sleep(1_500); // let detached cleanup log its [cleanup] lines
     await this.mock.stop();
-    for (const b of this.browsers) await b.close().catch(() => {});
+    for (const browser of this.browsers) {
+      // The matrix runs independent sites. Once all contexts have gone, only
+      // Chrome process teardown remains. Join it before reporting the suite.
+      const idle = browser.contexts().length === 0;
+      const closing = browser.close().catch(() => {});
+      if (pendingCloses && idle) pendingCloses.push(closing);
+      else await closing;
+    }
   }
 }
 
@@ -1934,6 +1941,7 @@ async function main(): Promise<void> {
   }
   rawWrite(`temp dir: ${TMP}\n`);
   const outcomes: { name: string; ok: boolean; ms: number; error?: string }[] = [];
+  const pendingCloses: Promise<void>[] = [];
   for (const s of selected) {
     h = new Harness();
     await h.mock.start();
@@ -1948,9 +1956,10 @@ async function main(): Promise<void> {
     } catch (err) {
       outcomes.push({ name: s.name, ok: false, ms: Date.now() - t0, error: String(err) });
     } finally {
-      await h.shutdown();
+      await h.shutdown(matrixFixture ? pendingCloses : undefined);
     }
   }
+  await Promise.all(pendingCloses);
   rawWrite('\n=== summary\n');
   for (const o of outcomes) {
     rawWrite(`${o.ok ? '✅' : '❌'} ${o.name} (${Math.round(o.ms / 1000)}s)${o.error ? `  ${o.error}` : ''}\n`);
