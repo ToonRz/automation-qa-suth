@@ -326,7 +326,13 @@ npm run update:check
 หากติดตั้ง dependency / typecheck ไม่ผ่าน จะยังใช้ runtime เดิม; หากสลับหรือสั่ง launchd เริ่มไม่สำเร็จจะพยายาม rollback
 การเริ่มผ่าน launchd สำเร็จไม่ได้ตรวจสุขภาพ Telegram หรือรับประกันว่า process ใหม่จะไม่ crash ภายหลัง
 
-**สร้าง release ให้เครื่องอื่นตาม**: commit/push โค้ดที่ทดสอบแล้ว จากนั้นสร้าง tag เช่น `v1.0.0`
+**ตรวจเวอร์ชัน** ใช้ `cat VERSION` ที่ root ของโปรเจกต์ตั้งแต่ v0.3.2 เป็นต้นไป
+ไฟล์นี้มากับโค้ดทุกเครื่อง รวมถึงเครื่องสำรอง เมื่อย้อนกลับ Git จะคืนไฟล์ตาม commit เดิม
+รุ่นก่อน v0.3.2 ไม่มีไฟล์นี้ ให้ดูเลขจาก `package.json` แทน
+
+**สร้าง release ให้เครื่องอื่นตาม** หลังทดสอบและ commit โค้ดแล้ว ใช้ `npm version patch`
+(หรือ `minor` / `major`) เพื่อสร้าง commit และ tag พร้อมอัปเดต `VERSION`, `package.json` และ `package-lock.json`
+จากนั้น push branch และ tag เช่น `git push --atomic origin main v1.0.0`
 และ Publish release ใน [GitHub Releases](https://github.com/ToonRz/automation-qa-suth/releases/new)
 โดยตั้งเป็น Latest release. ใช้ tag `vMAJOR.MINOR.PATCH`, ไม่เลือก prerelease/draft
 ตาม [GitHub API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) tag อย่างเดียวที่ยังไม่ publish release จะไม่ถูกเลือก

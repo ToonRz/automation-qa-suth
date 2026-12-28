@@ -190,6 +190,12 @@ async function update(repo, checkOnly = false) {
     stage = fs.mkdtempSync(path.join(path.dirname(repo), '.court-release-'));
     const archive = command('git', ['archive', target], repo);
     command('tar', ['-xf', '-', '-C', stage], repo, { input: archive });
+    // VERSION travels with the checkout, so rollback also restores it.
+    const marker = path.join(stage, 'VERSION');
+    if (!fs.existsSync(marker) || !fs.lstatSync(marker).isFile() ||
+        fs.readFileSync(marker, 'utf8').trim() !== tag) {
+      throw new Error(`VERSION must match release tag ${tag}`);
+    }
     log(`Preparing ${tag}`);
     command('npm', ['ci', '--no-audit', '--no-fund'], stage, { timeout: 300_000 });
     command(process.execPath, [path.join(stage, 'node_modules/typescript/bin/tsc'), '--noEmit'], stage);

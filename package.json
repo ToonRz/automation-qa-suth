@@ -1,6 +1,6 @@
 {
   "name": "court-booking-bot",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "Playwright E2E booking bot for susport.sc.su.ac.th (9 parallel accounts, 12:00:00 trigger). Telegram bot interface for multi-user.",
   "scripts": {
@@ -20,7 +20,8 @@
     "test:fast-confirm": "ts-node src/server/testFastConfirm.ts",
     "test:perf": "node scripts/test-performance.cjs",
     "test:log-audit": "ts-node src/server/testLogAudit.ts",
-    "test:wipe": "ts-node src/server/testLogAudit.ts w-wipe w-nowipe w-lost w-already w-stale-verify w-deadline w-click-deadline w-killswitch"
+    "test:wipe": "ts-node src/server/testLogAudit.ts w-wipe w-nowipe w-lost w-already w-stale-verify w-deadline w-click-deadline w-killswitch",
+    "version": "node -e \"require('node:fs').writeFileSync('VERSION', 'v' + require('./package.json').version + '\\n')\" && git add -- VERSION"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

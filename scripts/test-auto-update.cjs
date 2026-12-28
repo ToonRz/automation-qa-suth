@@ -28,12 +28,19 @@ function fixture(t, options = {}) {
   fs.writeFileSync(path.join(remote, 'package-lock.json'), '{}');
   fs.writeFileSync(path.join(remote, 'code.txt'), 'old');
   run(remote, 'add', '.');
+  if (!options.legacy) {
+    fs.writeFileSync(path.join(remote, 'VERSION'), 'v0.9.0\n');
+    run(remote, 'add', 'VERSION');
+  }
   run(remote, 'commit', '-m', 'initial');
   run(root, 'clone', remote, repo);
   const before = run(repo, 'rev-parse', 'HEAD');
   run(repo, 'remote', 'set-url', 'origin', 'https://github.com/example/courts.git');
   fs.writeFileSync(path.join(remote, 'code.txt'), 'new');
   fs.writeFileSync(path.join(remote, 'config/court-ids.json'), '{"version":2}');
+  if (!options.missingVersion) {
+    fs.writeFileSync(path.join(remote, 'VERSION'), options.badVersion ? 'v0.9.9\n' : 'v1.0.0\n');
+  }
   if (options.trackedSecret) {
     fs.writeFileSync(path.join(remote, '.env'), 'DO_NOT_DEPLOY=1');
     run(remote, 'add', '-f', '.env');
@@ -117,6 +124,7 @@ test('successful update preserves secrets/cache, changes dependencies and restar
   const f = fixture(t);
   await f.api.update(f.repo);
   assert.equal(f.read('code.txt'), 'new');
+  assert.equal(f.read('VERSION'), 'v1.0.0\n');
   assert.equal(f.read('node_modules/version'), 'new');
   assert.equal(f.read('.env'), 'LOCAL_ONLY=1');
   assert.equal(f.read('config/users.json'), '{"local":true}');
@@ -133,15 +141,31 @@ test('standby machine updates without starting bot', async t => {
   const f = fixture(t, { active: false });
   await f.api.update(f.repo);
   assert.equal(f.read('code.txt'), 'new');
+  assert.equal(f.read('VERSION'), 'v1.0.0\n');
   assert(!f.active());
   assert(!f.calls.includes('bootstrap'));
 });
+test('first update from a release without VERSION creates a clean marker', async t => {
+  const f = fixture(t, { legacy: true });
+  await f.api.update(f.repo);
+  assert.equal(f.read('VERSION'), 'v1.0.0\n');
+  f.api.assertClean(f.repo);
+});
+for (const option of ['badVersion', 'missingVersion']) {
+  test(`${option} rejects a release before stopping the bot`, async t => {
+    const f = fixture(t, { legacy: true, [option]: true });
+    await assert.rejects(f.api.update(f.repo), /VERSION must match/);
+    assert.equal(run(f.repo, 'rev-parse', 'HEAD'), f.before);
+    assert(!f.calls.includes('bootout'));
+  });
+}
 for (const option of ['npmFailure', 'typeFailure', 'networkFailure', 'trackedSecret']) {
   test(`${option} leaves original checkout and runtime intact`, async t => {
     const f = fixture(t, { [option]: true });
     await assert.rejects(f.api.update(f.repo));
     assert.equal(run(f.repo, 'rev-parse', 'HEAD'), f.before);
     assert.equal(f.read('node_modules/version'), 'old');
+  assert.equal(f.read('VERSION'), 'v0.9.0\n');
     assert.equal(f.read('config/court-ids.json'), '{"runtime":42}');
     assert(!f.calls.includes('bootout'));
   });
@@ -152,6 +176,7 @@ test('restart failure rolls back source, branch, dependencies and runtime cache'
   assert.equal(run(f.repo, 'rev-parse', 'HEAD'), f.before);
   assert.equal(run(f.repo, 'branch', '--show-current'), 'main');
   assert.equal(f.read('node_modules/version'), 'old');
+  assert.equal(f.read('VERSION'), 'v0.9.0\n');
   assert.equal(f.read('config/court-ids.json'), '{"runtime":42}');
   assert(f.active());
 });
@@ -203,6 +228,7 @@ test('missing prepared dependencies restores original modules after checkout', a
   await assert.rejects(f.api.update(f.repo));
   assert.equal(run(f.repo, 'rev-parse', 'HEAD'), f.before);
   assert.equal(f.read('node_modules/version'), 'old');
+  assert.equal(f.read('VERSION'), 'v0.9.0\n');
   assert.equal(f.read('config/court-ids.json'), '{"runtime":42}');
   assert(f.active());
 });
@@ -218,5 +244,6 @@ test('ignored local file colliding with release is never overwritten', async t =
   assert.equal(f.read('local-data.txt'), 'keep me');
   assert.equal(run(f.repo, 'rev-parse', 'HEAD'), f.before);
   assert.equal(f.read('node_modules/version'), 'old');
+  assert.equal(f.read('VERSION'), 'v0.9.0\n');
   assert(f.active());
 });
